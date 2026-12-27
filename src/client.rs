@@ -1,0 +1,5460 @@
+//! 客户端本地能力：自己读投影文件、在世界里画全息蓝图、屏幕小面板。
+//!
+//! 0.8.0：不再用木棍 / 原版箱子菜单当入口。进世界后左上角有一个「投影」按钮，
+//! 点开就是本地面板：选投影、开关预览、翻层、整栋/单层，以及给服务端发开始/停止指令。
+//! 真正铺方块、扣材料、强制加载区块仍由服务端完成（单机，或服务器也装了同一个 hmod）。
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use mod_api::prelude::*;
+use mod_api::{
+    BlockState, Camera, ClientHost, ClientTickPostEvent, Hand, HostBlockStates, ItemKey, ConfigPath, DrawContext, Flow, GuiLayer, GuiLayerDrawEvent,
+    GuiLayerPlacement, GuiRenderPostEvent, MouseScrollingEvent, RegisterGuiLayersEvent, SubmitCustomGeometryEvent, Text,
+    ModelInstance, ModelRef, TouchInputEvent, WorldDepth, WorldLine, WorldQuad,
+    LightCoords, Overlay, SoundPlay, SoundSource,
+};
+
+use crate::litematic::{Parser, Run};
+
+/// 预览面板图层 id
+pub const LAYER_ID: &str = "litematic_builder:preview";
+const DATA_DIR: &str = "schematics";
+/// 客户端每次 tick 解析用掉的工作量（单位≈1ns，客户端 tick 50 ms 里很安全）
+const PARSE_BUDGET: i64 = 100_000;
+/// 一帧最多画多少个面（引擎每视图 4096）
+const MAX_QUADS: usize = 3600;
+/// 预览最多保留多少段方块（约 3.2 MB；超了只画一部分，不 OOM）
+const RUN_CAP: usize = 120_000;
+/// 带贴图虚影最多画多少个方块实例（引擎每视图 16384，留一点余量）
+const TEXTURED_CAP: usize = 15_500;
+
+/// 服务端有没有装同一个 mod（收到过它的面板通道就算有）
+static SERVER_HERE: AtomicBool = AtomicBool::new(false);
+
+/// 服务端发过面板通道（登录心跳或任务清单）→ 说明服务器也装了本 mod
+pub fn mark_server_seen() {
+    SERVER_HERE.store(true, Ordering::Relaxed);
+}
+
+pub fn server_here() -> bool {
+    SERVER_HERE.load(Ordering::Relaxed)
+}
+
+/// 个人存档（单人集成服务端）模式：功能方块也允许自动放置，不限制自动功能。
+/// 其它情况（远程服务器，包括装/没装本模组的服）只显示虚影，关闭全部自动功能。
+pub fn personal_world(host: &dyn ClientHost) -> bool {
+    host.client_session()
+        .client_server()
+        .is_some_and(|s| s.integrated_local)
+}
+
+/// 当前客户端所在维度；用来区分「同一次连接换维度」和「断开/换服务器」
+static SERVER_DIM: Mutex<Option<String>> = Mutex::new(None);
+
+/// 客户端进入新世界/新服务器：从标题/断开后加入时清掉上一局的「服务端已装模组」标记，
+/// 否则单机玩过再进远程原版服会继续走服务端通道，自动放置发包回退永远不触发。
+pub fn on_client_level_load(dimension: &str) {
+    let mut dim = lock_server_dim();
+    if dim.is_none() {
+        SERVER_HERE.store(false, Ordering::Relaxed);
+        *lock(&SPIRIT) = None;
+        SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
+        // 换世界/换服后把自动功能复位，服务器模式下不会沿用单机开过的自动放置
+        if let Some(ui) = lock(&UI).as_mut() {
+            ui.auto_place = false;
+            ui.auto_layer = false;
+            ui.screen = Screen::Closed;
+        }
+    }
+    *dim = Some(dimension.to_string());
+}
+
+/// 离开世界/服务器时清掉标记；同一次连接换维度时旧维度卸载不清。
+pub fn on_client_level_unload(dimension: &str) {
+    let mut dim = lock_server_dim();
+    if dim.as_deref() == Some(dimension) {
+        SERVER_HERE.store(false, Ordering::Relaxed);
+        *lock(&SPIRIT) = None;
+        SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
+        *dim = None;
+    }
+}
+
+fn lock_server_dim() -> std::sync::MutexGuard<'static, Option<String>> {
+    SERVER_DIM.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GhostBox {
+    x: u16,
+    z: u16,
+    len: u16,
+    y0: u16,
+    y1: u16,
+    block: u16,
+}
+
+/// 客户端解析好的几何：只留非空气的段，按 y 分层
+struct Model {
+    name: String,
+    size: [i32; 3],
+    layers: Vec<Vec<Run>>,
+    /// 调色板每一项的预览颜色（0xRRGGBB）
+    colors: Vec<u32>,
+    /// 整栋预览用的合并长方体（相同段在连续层里合成一根柱子）
+    boxes: Vec<GhostBox>,
+    /// 调色板每一项对应的原版贴图虚影模型下标（GHOST_MODEL_KEYS）
+    palette_models: Vec<Option<u16>>,
+    /// 带贴图虚影采样出的方块列表：(x, y, z, 调色板下标)
+    preview_blocks: Vec<(u16, u16, u16, u16)>,
+    /// 按虚影模型下标分好组的带贴图方块坐标（有序，每帧渲染不再重建 BTreeMap）
+    preview_groups: Vec<(u16, Vec<(u16, u16, u16)>)>,
+    /// 全部非空气投影格 (x, y, z, 调色板下标)，用于校验后隐藏已经放好的虚影
+    all_blocks: Vec<(u16, u16, u16, u16)>,
+    first: usize,
+    last: usize,
+    total: u64,
+    /// 段数超上限被裁过（预览只是形状，不保证每格都画）
+    simplified: bool,
+    /// 材料清单：(方块名, 数量)，按数量从多到少
+    materials: Vec<(String, u64)>,
+    /// 调色板完整方块状态串（用于准星指向虚影时显示名称/ID/属性）
+    palette: Vec<String>,
+    /// 按 (x, z) 建索引的合并柱，用于 O(1) 判断某格是否有虚影方块
+    box_cols: HashMap<(u16, u16), Vec<GhostBox>>,
+}
+
+struct Parsing {
+    name: String,
+    parser: Parser,
+    ticks: u32,
+    progress: String,
+}
+
+#[derive(Clone)]
+struct Ui {
+    page: usize,
+    pick: usize,
+    layer: usize,
+    whole: bool,
+    preview: bool,
+    /// 0=关（只显示左上角按钮），其余是当前全屏页面
+    screen: Screen,
+    /// 选区模式按钮的显示状态：0 简易 / 1 高级
+    selection_advanced: bool,
+    /// 虚影不透明度档位：0=45% 1=65% 2=82%
+    alpha_slot: u8,
+    /// 材料清单页
+    mat_page: usize,
+    /// 保存当前建筑的宽/高/长（水平 X、垂直 Y、水平 Z）
+    save_w: i32,
+    save_h: i32,
+    save_d: i32,
+    /// 保存区域中心：false=玩家为中心 true=准星方块为中心
+    save_aim: bool,
+    /// 保存区域精确坐标边界（min/max，由准星确认的 3 个点算出）
+    save_min: [i32; 3],
+    save_max: [i32; 3],
+    /// 保存选区调整步长（1 / 4 / 16 格）
+    save_step: i32,
+    /// 准星确认的 3 个点：p1/p2 定水平大小，p3 定高度上限
+    save_p1: Option<[i32; 3]>,
+    save_p2: Option<[i32; 3]>,
+    save_p3: Option<[i32; 3]>,
+    /// 正在进行「保存当前建筑」的 3 点选点流程（关闭菜单后左上角会出现「记②/记③」快选按钮）
+    save_flow: bool,
+    /// 角点选区：第一个角点（准星选中的方块坐标）
+    corner_a: Option<[i32; 3]>,
+    /// 材料清单：隐藏已经不缺的材料
+    hide_full: bool,
+    /// 正在设置替换的原始方块名
+    replace_target: String,
+    /// 逐格慢速搭建：每次只放 1 格（创造模式也可用来测试）
+    slow: bool,
+    /// 手持与虚影对应的方块时，准星指着就自动放上去
+    auto_place: bool,
+    /// 分层搭建：当前层全部放完后自动翻到下一层继续自动放置
+    auto_layer: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Closed,
+    Main,
+    Files,
+    Placement,
+    Config,
+    Manager,
+    Tasks,
+    Region,
+    Browser,
+    Materials,
+    Layer,
+    Auto,
+    Save,
+    Replace,
+}
+
+impl Default for Ui {
+    fn default() -> Self {
+        Ui {
+            page: 0,
+            pick: 0,
+            layer: 0,
+            whole: true,
+            preview: true,
+            screen: Screen::Closed,
+            selection_advanced: false,
+            alpha_slot: 1,
+            mat_page: 0,
+            save_w: 32,
+            save_h: 32,
+            save_d: 32,
+            save_aim: false,
+            save_min: [0, 0, 0],
+            save_max: [-1, 0, 0],
+            save_step: 1,
+            save_p1: None,
+            save_p2: None,
+            save_p3: None,
+            save_flow: false,
+            corner_a: None,
+            hide_full: false,
+            replace_target: String::new(),
+            slow: false,
+            auto_place: true,
+            auto_layer: true,
+        }
+    }
+}
+
+/// 锁中毒也照常拿回来用：wasm 里一次 panic 若把静态锁全毒化，后面每次
+/// 调用都会连锁 panic，看起来就是「点一下就崩」。
+fn lock<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
+    slot.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+static MODEL: Mutex<Option<Arc<Model>>> = Mutex::new(None);
+/// 重进存档时服务端发来的上次投影恢复信息
+#[derive(Clone)]
+struct RestoreInfo {
+    source: String,
+    origin: [i32; 3],
+    layer: i32,
+}
+static RESTORE: Mutex<Option<RestoreInfo>> = Mutex::new(None);
+static LAST_SYNC: Mutex<Option<(String, [i32; 3], i32)>> = Mutex::new(None);
+/// 已经和世界实际方块一致的虚影格（局部坐标）：渲染、瞄准、手持放置都跳过它们
+#[derive(Clone, PartialEq)]
+struct PlacedKey {
+    name: String,
+    origin: [i32; 3],
+    rot: u8,
+    mirror: bool,
+}
+static PLACED: Mutex<(Option<PlacedKey>, BTreeSet<(u16, u16, u16)>, usize)> =
+    Mutex::new((None, BTreeSet::new(), 0));
+/// 调色板解析缓存：方块状态 / 对应物品（避免每 tick 每格重复字符串转状态）
+static PALETTE_STATES: Mutex<Option<(String, Vec<Option<BlockState>>)>> = Mutex::new(None);
+static PALETTE_ITEMS: Mutex<Option<(String, bool, Vec<Option<ItemKey>>)>> = Mutex::new(None);
+/// 刚发给服务端、等世界回写的自动放置格：((局部坐标), 世界坐标, 调色板下标, 发送 tick)
+static AUTO_PENDING: Mutex<Vec<((u16, u16, u16), [i32; 3], u16, u32)>> = Mutex::new(Vec::new());
+
+fn palette_states(host: &dyn ClientHost, model: &Model) -> Vec<Option<BlockState>> {
+    let mut cache = lock(&PALETTE_STATES);
+    let fresh = cache.as_ref().is_some_and(|(name, _)| name == &model.name);
+    if !fresh {
+        let list: Vec<Option<BlockState>> = model
+            .palette
+            .iter()
+            .map(|text| if text.is_empty() { None } else { host.block_state_id(text) })
+            .collect();
+        *cache = Some((model.name.clone(), list));
+    }
+    cache.as_ref().map(|(_, list)| list.clone()).unwrap_or_default()
+}
+
+fn palette_item_list(host: &dyn ClientHost, model: &Model) -> Vec<Option<ItemKey>> {
+    let personal = personal_world(host);
+    let mut cache = lock(&PALETTE_ITEMS);
+    let fresh = cache.as_ref().is_some_and(|(name, p, _)| name == &model.name && *p == personal);
+    if !fresh {
+        let list: Vec<Option<ItemKey>> = model
+            .palette
+            .iter()
+            .map(|text| {
+                if text.is_empty() || crate::is_air_state(text) {
+                    return None;
+                }
+                // 水/岩浆虚影对应水桶/岩浆桶，手持桶瞄准虚影即可自动放置水源
+                if crate::is_fluid_state(text) {
+                    return crate::hud::resolve_key_pub(host, text);
+                }
+                let state = host.block_state_id(text)?;
+                // 服务器模式不提供自动放置；个人存档里功能方块也可照常自动放置
+                if !personal && crate::is_functional_block(host, state) {
+                    return None;
+                }
+                host.block_item(state.block())
+            })
+            .collect();
+        *cache = Some((model.name.clone(), personal, list));
+    }
+    cache.as_ref().map(|(_, _, list)| list.clone()).unwrap_or_default()
+}
+
+fn placed_key(model: &Model, origin: [i32; 3]) -> PlacedKey {
+    PlacedKey {
+        name: model.name.clone(),
+        origin,
+        rot: *lock(&ROT),
+        mirror: *lock(&MIRROR),
+    }
+}
+
+/// 每个客户端 tick 扫一小批投影格，记录世界里已经放对的格，虚影下次渲染自动消失
+fn scan_placed_tick(host: &dyn ClientHost) {
+    let Some(model) = lock(&MODEL).clone() else { return; };
+    let Some(origin) = *lock(&ORIGIN) else { return; };
+    let Some(player) = host.local_player() else { return; };
+    let Some(level) = player.entity().level(host) else { return; };
+    let key = placed_key(&model, origin);
+    let n = model.all_blocks.len();
+    let states = palette_states(host, &model);
+    let tick_now = TICK_NO.load(Ordering::Relaxed);
+    // 刚让服务端放的格优先确认：世界一更新就立刻隐藏虚影，不用等后台整圈扫描
+    {
+        let mut pending = lock(&AUTO_PENDING);
+        if !pending.is_empty() {
+            let mut guard = lock(&PLACED);
+            let same_key = guard.0.as_ref() == Some(&key);
+            pending.retain(|(local, world, block, sent)| {
+                if tick_now.wrapping_sub(*sent) > 20 {
+                    return false;
+                }
+                let Some(actual) = level.block_state(host, *world) else { return true; };
+                let Some(target) = states.get(*block as usize).copied().flatten() else { return true; };
+                if actual == target
+                    || actual.block().id(host) == target.block().id(host)
+                {
+                    if same_key {
+                        guard.1.insert(*local);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+    if n == 0 { return; }
+    {
+        let mut guard = lock(&PLACED);
+        if guard.0.as_ref() != Some(&key) {
+            guard.0 = Some(key);
+            guard.1.clear();
+            guard.2 = 0;
+        }
+        let start = guard.2.min(n);
+        // 自己放的格由上面的待确认列表即时更新；后台整圈扫描放慢到 64 格/tick，省 CPU
+        let end = (start + 64).min(n);
+        for &(lx, ly, lz, block) in &model.all_blocks[start..end] {
+            let pos = [origin[0] + lx as i32, origin[1] + ly as i32, origin[2] + lz as i32];
+            let Some(actual) = level.block_state(host, pos) else { continue; };
+            let same = if let Some(target_state) = states.get(block as usize).copied().flatten() {
+                actual == target_state
+                    || actual.block().id(host) == target_state.block().id(host)
+            } else {
+                let target = model.palette.get(block as usize).map(String::as_str).unwrap_or("");
+                actual.block().id(host) == target.split('[').next().unwrap_or(target).trim()
+            };
+            if same {
+                guard.1.insert((lx, ly, lz));
+            } else {
+                guard.1.remove(&(lx, ly, lz));
+            }
+        }
+        guard.2 = if end >= n { 0 } else { end };
+    }
+}
+
+/// 某个局部投影格是否已经在世界里放好
+fn ghost_is_placed(model: &Model, origin: [i32; 3], lx: u16, ly: u16, lz: u16) -> bool {
+    let key = placed_key(model, origin);
+    let guard = lock(&PLACED);
+    guard.0.as_ref() == Some(&key) && guard.1.contains(&(lx, ly, lz))
+}
+/// 资源加载后解析好的原版贴图虚影模型句柄（与 GHOST_MODEL_KEYS 同序）
+static GHOST_REFS: Mutex<Vec<Option<ModelRef>>> = Mutex::new(Vec::new());
+/// 服务端推来的材料清单（含已有一栏和替换/忽略状态）
+static MAT_LIST: Mutex<Option<crate::bridge::MatList>> = Mutex::new(None);
+/// 准星当前指着的虚影方块：绝对坐标 + 调色板下标
+static AIM_GHOST: Mutex<Option<([i32; 3], u16)>> = Mutex::new(None);
+/// 准星虚影每帧 DDA 太费：同一客户端 tick 内只重算一次
+static AIM_TICK: Mutex<u32> = Mutex::new(u32::MAX);
+/// 手持自动放置速度额度：每次只放 1 格
+static AUTO_CREDIT: Mutex<u32> = Mutex::new(0);
+/// 原版 Minecraft.handleKeybinds 按住右键的间隔：放置后 use_delay = 4，即每 4 tick 放 1 格（约 5 格/秒）
+static AUTO_COOLDOWN: Mutex<u32> = Mutex::new(0);
+/// 生存模式方块交互触距（从玩家眼睛到方块中心，原版 4.5 格，留 0.05 浮点余量）
+const AUTO_REACH: f64 = 4.55;
+
+/// 取本地玩家真实眼睛位置（第三人称时相机在人物身后，不能拿相机位置当触距起点）
+fn player_reach_eye(host: &dyn ClientHost, fallback: [f64; 3]) -> [f64; 3] {
+    host.local_player()
+        .and_then(|p| p.entity().eye_position(host))
+        .unwrap_or(fallback)
+}
+/// 当前材料/替换表格页可显示的行数（由 draw 计算）
+static MAT_VISIBLE_ROWS: Mutex<usize> = Mutex::new(8);
+/// 材料/替换列表的滚动行号（单页滑动查看）
+static MAT_SCROLL: Mutex<usize> = Mutex::new(0);
+/// 材料/替换列表当前可滑动区域（GUI 像素）
+static MAT_RECT: Mutex<[f32; 4]> = Mutex::new([0.0; 4]);
+/// 列表拖动状态（触屏上下滑动）
+#[derive(Clone, Copy)]
+struct DragState {
+    id: u64,
+    last_y: f32,
+    accum: f32,
+}
+static DRAG: Mutex<Option<DragState>> = Mutex::new(None);
+
+pub fn on_mat_list(list: crate::bridge::MatList) {
+    *lock(&MAT_LIST) = Some(list);
+}
+
+pub fn set_ghost_refs(refs: Vec<Option<ModelRef>>) {
+    *lock(&GHOST_REFS) = refs;
+}
+static PARSING: Mutex<Option<Parsing>> = Mutex::new(None);
+static UI: Mutex<Option<Ui>> = Mutex::new(None);
+static FILES: Mutex<Option<Vec<String>>> = Mutex::new(None);
+/// 面板上显示的一句话状态（错误优先），tick/输入里更新
+static STATUS: Mutex<Option<(String, bool)>> = Mutex::new(None);
+/// 选了但还没开始读：文件名放这儿，tick 里再读盘
+static WANT: Mutex<Option<String>> = Mutex::new(None);
+/// 需要刷新文件列表
+static WANT_LIST: AtomicBool = AtomicBool::new(false);
+/// tick 计数（列表重试用）
+static TICK_NO: AtomicU32 = AtomicU32::new(0);
+/// 面板矩形（GUI 像素）
+static RECT: Mutex<[f32; 4]> = Mutex::new([0.0; 4]);
+/// 菜单矩形
+static MENU_RECT: Mutex<[f32; 4]> = Mutex::new([0.0; 4]);
+/// 所有可点区域：面板按钮、菜单行、翻页、关闭
+static HITS: Mutex<Vec<(Target, [f32; 4])>> = Mutex::new(Vec::new());
+/// 按下的是哪个目标、哪根手指
+static PRESS: Mutex<Option<(u64, Target)>> = Mutex::new(None);
+/// 位置调整按钮长按连发：(目标, 起始 tick, 上次触发 tick)
+static REPEAT_HOLD: Mutex<Option<(Target, u32, u32)>> = Mutex::new(None);
+/// 屏幕尺寸
+static SCREEN: Mutex<[f32; 2]> = Mutex::new([0.0; 2]);
+/// 手指/光标的最后位置，只用来做悬停配色
+static CURSOR: Mutex<[f32; 2]> = Mutex::new([0.0; 2]);
+/// 投影落脚点：完整包围盒最小角的绝对世界坐标。None = 还没定
+static ORIGIN: Mutex<Option<[i32; 3]>> = Mutex::new(None);
+/// 微调步长（格）
+static STEP: Mutex<i32> = Mutex::new(1);
+static ROT: Mutex<u8> = Mutex::new(0);
+static MIRROR: Mutex<bool> = Mutex::new(false);
+
+/// 位置调整「灵魂出窍」：记住进入前落点（取消时还原）和虚影相对玩家的偏移
+#[derive(Clone)]
+struct SpiritState {
+    saved_origin: [i32; 3],
+    offset: [i32; 3],
+}
+static SPIRIT: Mutex<Option<SpiritState>> = Mutex::new(None);
+/// 刚在文件列表选中蓝图：解析完成后自动进入灵魂出窍调整位置
+static SPIRIT_AFTER_LOAD: AtomicBool = AtomicBool::new(false);
+/// 服务端通知「整栋搭建完成、已自动卸载投影」：清本地虚影后下一 tick 回执 action 22
+static AUTO_UNLOAD_ACK: AtomicBool = AtomicBool::new(false);
+/// 自动卸载时若正在灵魂出窍，先回执 action 21 让服务端恢复游戏模式
+static AUTO_UNLOAD_HAD_SPIRIT: AtomicBool = AtomicBool::new(false);
+
+/// 客户端逐 tick 增量校验：把虚影与落点处的真实世界逐格比对。
+struct Verify {
+    expected: HashMap<(i32, i32, i32), u16>,
+    cursor: usize,
+    volume: usize,
+    missing: u32,
+    wrong: u32,
+    extra: u32,
+    done: bool,
+    samples: Vec<String>,
+    /// 校验发现的问题格（本地坐标，kind: 0 缺 1 错 2 多），供世界内高亮
+    cells: Vec<(i32, i32, i32, u8)>,
+}
+static VERIFY: Mutex<Option<Verify>> = Mutex::new(None);
+
+/// 客户端本地保存建筑：按世界坐标 XYZ 逐格读取（只读取已加载区块），
+/// 分 tick 扫描后写成标准 .litematic，放到 schematics 目录；不依赖服务端模组。
+struct ClientSaveJob {
+    name: String,
+    min: [i32; 3],
+    size: [i32; 3],
+    cursor: usize,
+    total: usize,
+    palette: Vec<String>,
+    grid: Vec<u16>,
+    state_cache: HashMap<BlockState, u16>,
+    ticks: u32,
+}
+static CLIENT_SAVE: Mutex<Option<ClientSaveJob>> = Mutex::new(None);
+/// 当前屏幕高度能放下的文件行数
+static VISIBLE_ROWS: Mutex<usize> = Mutex::new(5);
+
+// 版面（GUI 像素）
+const MARGIN: f32 = 6.0;
+const PAD: f32 = 8.0;
+const ROW: f32 = 10.0;
+const BTN_H: f32 = 20.0;
+const BTN_GAP: f32 = 3.0;
+const TAB_W: f32 = 58.0;
+const TAB_H: f32 = 18.0;
+
+const ACCENT: u32 = 0xFF7FD4FF;
+const TEXT: u32 = 0xFFFFFFFF;
+const DIM: u32 = 0xFFA8A8A8;
+const OK: u32 = 0xFF6BE58C;
+const MISS: u32 = 0xFFFF8080;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Btn {
+    Toggle,
+    Whole,
+    Prev,
+    Next,
+    Front,
+    Center,
+    Aim,
+    Step,
+    Alpha,
+    MoveX(i32),
+    MoveY(i32),
+    MoveZ(i32),
+    Rotate,
+    Mirror,
+    Verify,
+    AutoLayer,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MainBtn {
+    PlaceList,
+    Loaded,
+    Load,
+    RegionEditor,
+    SelectionBrowser,
+    SelectionMode,
+    Config,
+    Manager,
+    Tasks,
+    ToolMode,
+    UnloadBlueprint,
+    Materials,
+    Layer,
+    Auto,
+    SaveWorld,
+    QuickBuild,
+}
+
+/// 可点击的目标
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Button(Btn),
+    Main(MainBtn),
+    /// 文件列表第几个文件（整表下标）
+    Row(usize),
+    Page(i32),
+    Refresh,
+    Unload,
+    /// 左上角收起时的「投影」按钮
+    Tab,
+    /// 灵魂出窍调整位置：确认 / 取消
+    SpiritConfirm,
+    SpiritCancel,
+    /// 返回上一级 / 返回游戏
+    Back,
+    Close,
+    AutoStart,
+    AutoStop,
+    AutoSlow,
+    AutoPlaceToggle,
+    QuickBuild,
+    ChestBuild,
+    MatIgnore(usize),
+    MatReplace(usize),
+    MatHideFull,
+    ReplacePick(usize),
+    ReplaceClear,
+    SaveW,
+    SaveH,
+    SaveD,
+    SaveStep(u8, i32),
+    SaveAim,
+    SaveCornerA,
+    SaveCornerB,
+    SaveCornerRun,
+    SavePoint(u8),
+    SaveReset,
+    SaveRun,
+    SaveBound(u8, bool, i32),
+    SaveBoundsStep,
+    MatPage(i32),
+}
+
+// ── 文件与解析 ────────────────────────────────────────────────────────
+
+fn list_files(host: &dyn ClientHost) -> Vec<String> {
+    let files = host.data_files();
+    let Ok(folder) = ConfigPath::new(DATA_DIR) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut after: Option<String> = None;
+    for _ in 0..8 {
+        let Ok(page) = files.list(&folder, after.as_deref(), 64) else {
+            break;
+        };
+        if page.is_empty() {
+            break;
+        }
+        after = page.last().map(|entry| entry.name.clone());
+        for entry in page {
+            if entry.name.to_ascii_lowercase().ends_with(".litematic") {
+                names.push(entry.name);
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+/// 只读缓存，绝不碰磁盘：渲染回调里做 IO 会卡帧，甚至被宿主直接掐掉
+fn files() -> Vec<String> {
+    lock(&FILES).clone().unwrap_or_default()
+}
+
+fn set_status(text: impl Into<String>, bad: bool) {
+    *lock(&STATUS) = Some((text.into(), bad));
+}
+
+/// 清掉客户端当前投影的本地虚影/落点/材料与进度缓存（卸载或完工自动卸载共用）
+fn clear_local_blueprint() {
+    *lock(&MODEL) = None;
+    *lock(&ORIGIN) = None;
+    *lock(&MAT_LIST) = None;
+    *lock(&STEP) = 1;
+    *lock(&LAST_SYNC) = None;
+    *lock(&PLACED) = (None, BTreeSet::new(), 0);
+    *lock(&LOCAL_NEED) = None;
+    *lock(&AUTO_PENDING) = Vec::new();
+    *lock(&VERIFY) = None;
+    crate::hud::set_local_panel(None);
+}
+
+/// 服务端动作通道回话（自动放置结果 / 保存完成等）
+pub fn on_server_reply(reply: crate::bridge::Reply) {
+    // 整栋一键搭建完成：服务端已自动卸载投影，这里清掉客户端虚影并回执
+    if reply.action == 22 && !reply.bad {
+        let had_spirit = lock(&SPIRIT).take().is_some();
+        clear_local_blueprint();
+        AUTO_UNLOAD_HAD_SPIRIT.store(had_spirit, Ordering::Relaxed);
+        AUTO_UNLOAD_ACK.store(true, Ordering::Relaxed);
+        *lock(&STATUS) = Some((reply.text, false));
+        return;
+    }
+    // 进入灵魂出窍失败：回滚本地调整状态；成功回话不覆盖面板提示
+    if reply.action == 20 && reply.bad {
+        if let Some(spirit) = lock(&SPIRIT).take() {
+            *lock(&ORIGIN) = Some(spirit.saved_origin);
+        }
+        *lock(&STATUS) = Some((reply.text, true));
+        return;
+    }
+    if (reply.action == 20 || reply.action == 21) && !reply.bad {
+        return;
+    }
+    *lock(&STATUS) = Some((reply.text, reply.bad));
+    if reply.refresh {
+        WANT_LIST.store(true, Ordering::Relaxed);
+    }
+    if reply.action == 1 && !reply.source.is_empty() {
+        *lock(&RESTORE) = Some(RestoreInfo {
+            source: reply.source.clone(),
+            origin: [reply.origin_x, reply.origin_y, reply.origin_z],
+            layer: reply.layer,
+        });
+        *lock(&WANT) = Some(reply.source);
+    }
+}
+
+/// 只登记「要载入这个文件」，真正的读盘和建解析器放到 tick 里
+fn request_load(name: String) {
+    set_status(format!("准备载入 {name}…"), false);
+    *lock(&WANT) = Some(name);
+}
+
+/// tick 里执行：读本地文件、建解析器（整个读盘过程不在输入/渲染回调里）
+fn begin_load(host: &dyn ClientHost, name: &str) {
+    if lock(&PARSING).is_some() {
+        set_status("上一个投影还在解析，稍等", true);
+        SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
+        return;
+    }
+    let relative = format!("{DATA_DIR}/{name}");
+    let Ok(path) = ConfigPath::new(&relative) else {
+        set_status("文件名不合法", true);
+        SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
+        return;
+    };
+    let files = host.data_files();
+    let bytes = match files.read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            set_status(format!("读不到 {name}（{err:?}）"), true);
+            SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
+            return;
+        }
+    };
+    if bytes.is_empty() {
+        set_status(format!("{name} 是空文件"), true);
+        SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
+        return;
+    }
+    if bytes.len() > (64 << 20) {
+        set_status(format!("文件太大（{} MB）", bytes.len() >> 20), true);
+        SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
+        return;
+    }
+    let mut parser = match Parser::new(Arc::new(bytes)) {
+        Ok(parser) => parser,
+        Err(err) => {
+            set_status(format!("解析失败：{err}"), true);
+            SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
+            return;
+        }
+    };
+    // 预览只需要形状：限制段数，大投影也不会把内存吃穿
+    parser.run_cap = RUN_CAP;
+    set_status(format!("开始解析 {name}…"), false);
+    *lock(&PARSING) = Some(Parsing {
+        name: name.to_string(),
+        parser,
+        ticks: 0,
+        progress: "开始…".to_string(),
+    });
+}
+
+/// 方块名 → 预览颜色（0xRRGGBB）。按常见方块族给近似色，其余按名字散列成柔和色。
+fn block_color(state: &str) -> u32 {
+    let s = state.to_ascii_lowercase();
+    let has = |word: &str| s.contains(word);
+    if has("cherry_leaves") || has("pink_petals") || has("pink_wool") || has("pink_concrete")
+        || has("pink_terracotta") || has("pink_glazed") || has("pink_stained")
+    {
+        return 0xF7A8C8;
+    }
+    if has("cherry_log") || has("cherry_wood") || has("cherry_planks") || has("stripped_cherry") {
+        return 0xD7A68A;
+    }
+    if has("diamond_block") || has("blue_ice") || has("light_blue_wool") || has("light_blue_concrete")
+        || has("light_blue_stained") || has("cyan_wool") || has("cyan_concrete") || has("cyan_stained")
+    {
+        return 0x8FE3F2;
+    }
+    if has("water") || has("ice") || has("blue_wool") || has("blue_concrete") || has("blue_stained") {
+        return 0x6FA8F5;
+    }
+    if has("leaves") || has("grass_block") || has("moss") || has("mossy") || has("bamboo")
+        || has("green_wool") || has("green_concrete") || has("green_stained") || has("lime_")
+    {
+        return 0x7CCB7A;
+    }
+    if has("log") || has("wood") || has("planks") || has("fence") || has("stairs") && has("oak")
+        || has("spruce") || has("dark_oak") || has("acacia") || has("jungle") || has("mangrove")
+    {
+        return 0xB58B64;
+    }
+    if has("white_") || has("snow") || has("quartz") || has("diorite") || has("calcite") {
+        return 0xF0F0F0;
+    }
+    if has("black") || has("deepslate") || has("basalt") || has("obsidian") || has("coal")
+        || has("dark") || has("netherite")
+    {
+        return 0x4A4A58;
+    }
+    if has("stone") || has("cobble") || has("andesite") || has("gravel") || has("tuff") {
+        return 0xA6A6A6;
+    }
+    if has("dirt") || has("mud") || has("soul") || has("podzol") || has("coarse") {
+        return 0x8A6A4A;
+    }
+    if has("brick") || has("terracotta") || has("granite") || has("copper") {
+        return 0xC97858;
+    }
+    if has("gold") || has("glowstone") || has("torch") || has("lantern") || has("shroomlight")
+        || has("honey") || has("yellow")
+    {
+        return 0xF5D76E;
+    }
+    if has("red_") || has("redstone") || has("crimson") || has("nether_wart") || has("tnt") {
+        return 0xE06C6C;
+    }
+    if has("purple") || has("amethyst") || has("magenta") || has("crying") || has("portal") {
+        return 0xB18CE0;
+    }
+    if has("glass") {
+        return 0xBFE8F5;
+    }
+    if has("lava") || has("fire") || has("orange") || has("shroom") {
+        return 0xF29B4A;
+    }
+    if has("chest") || has("barrel") || has("crafting") || has("furnace") || has("smoker") {
+        return 0xC49A5A;
+    }
+    // 其他方块：按名字稳定散列到柔和色，至少能区分相邻材料
+    let mut hash: u32 = 2166136261;
+    for byte in s.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(16777619);
+    }
+    let palette = [
+        0xE8B4B8, 0xD9C27A, 0xA8D8B0, 0x9BC7E8, 0xC4B0E8, 0xE8C49B, 0xB8D8D8, 0xD8B8D0,
+    ];
+    palette[(hash as usize) % palette.len()]
+}
+
+/// 把每层的水平段在连续层里合并成竖直柱子，减少整栋虚影的面数
+fn build_boxes(layers: &[Vec<Run>]) -> Vec<GhostBox> {
+    let mut boxes: Vec<GhostBox> = Vec::new();
+    let mut open: HashMap<(u16, u16, u16, u16), u16> = HashMap::new();
+    for (y, layer) in layers.iter().enumerate() {
+        let y = y as u16;
+        let mut next: HashMap<(u16, u16, u16, u16), u16> = HashMap::with_capacity(layer.len());
+        for run in layer {
+            let key = (run.x, run.z, run.len, run.block);
+            let y0 = open.remove(&key).unwrap_or(y);
+            next.insert(key, y0);
+        }
+        for (key, y0) in open.drain() {
+            boxes.push(GhostBox {
+                x: key.0,
+                z: key.1,
+                len: key.2,
+                y0,
+                y1: y,
+                block: key.3,
+            });
+        }
+        open = next;
+    }
+    let end = layers.len() as u16;
+    for (key, y0) in open {
+        boxes.push(GhostBox {
+            x: key.0,
+            z: key.1,
+            len: key.2,
+            y0,
+            y1: end,
+            block: key.3,
+        });
+    }
+    boxes
+}
+
+fn state_prop<'a>(state: &'a str, key: &str) -> Option<&'a str> {
+    let inner = state.split('[').nth(1)?.trim_end_matches(']');
+    for pair in inner.split(',') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k.trim() == key
+        {
+            return Some(v.trim());
+        }
+    }
+    None
+}
+
+/// 方块状态 → 我们打包的贴图虚影模型键。没有对应资源时回退到纯色方块。
+fn ghost_model_candidate(state: &str) -> Option<String> {
+    let base = state.split('[').next().unwrap_or(state).trim();
+    let base = base.strip_prefix("minecraft:").unwrap_or(base);
+    if let Some(stem) = base.strip_suffix("_stairs") {
+        let facing = state_prop(state, "facing").unwrap_or("north");
+        let half = state_prop(state, "half").unwrap_or("bottom");
+        if matches!(facing, "north" | "south" | "east" | "west")
+            && matches!(half, "top" | "bottom")
+        {
+            // 弯角（outer/inner）按直楼梯近似，不影响整体轮廓
+            return Some(format!("{stem}_stairs_{facing}_{half}"));
+        }
+    }
+    if let Some(stem) = base.strip_suffix("_slab") {
+        let kind = state_prop(state, "type").unwrap_or("bottom");
+        if matches!(kind, "top" | "bottom" | "double") {
+            return Some(format!("{stem}_slab_{kind}"));
+        }
+    }
+    if let Some(stem) = base.strip_suffix("_trapdoor") {
+        let open = state_prop(state, "open").unwrap_or("false") == "true";
+        if open {
+            let facing = state_prop(state, "facing").unwrap_or("north");
+            if matches!(facing, "north" | "south" | "east" | "west") {
+                return Some(format!("{stem}_trapdoor_open_{facing}"));
+            }
+        }
+        let half = state_prop(state, "half").unwrap_or("bottom");
+        let half = if half == "top" { "top" } else { "bottom" };
+        return Some(format!("{stem}_trapdoor_closed_{half}"));
+    }
+    if base.ends_with("_fence_gate") {
+        return Some(base.to_string());
+    }
+    if let Some(stem) = base.strip_suffix("_fence") {
+        let mut mask = 0u8;
+        if state_prop(state, "north") == Some("true") {
+            mask |= 1;
+        }
+        if state_prop(state, "east") == Some("true") {
+            mask |= 2;
+        }
+        if state_prop(state, "south") == Some("true") {
+            mask |= 4;
+        }
+        if state_prop(state, "west") == Some("true") {
+            mask |= 8;
+        }
+        return Some(format!("{stem}_fence_c{mask}"));
+    }
+    if let Some(stem) = base.strip_suffix("_wall") {
+        let up = usize::from(state_prop(state, "up").unwrap_or("true") != "false");
+        let level = |key: &str| match state_prop(state, key) {
+            Some("low") => 1,
+            Some("tall") => 2,
+            _ => 0,
+        };
+        return Some(format!(
+            "{stem}_wall_w{}{}{}{}{}",
+            up,
+            level("north"),
+            level("south"),
+            level("east"),
+            level("west")
+        ));
+    }
+    if base.ends_with("_shelf") {
+        let wood = base.trim_end_matches("_shelf");
+        return Some(format!("{wood}_planks"));
+    }
+    if base.ends_with("_wall_hanging_sign") {
+        let wood = base.trim_end_matches("_wall_hanging_sign");
+        let facing = state_prop(state, "facing").unwrap_or("north");
+        return Some(format!("hsign_{wood}_{facing}"));
+    }
+    if base.ends_with("_hanging_sign") {
+        let wood = base.trim_end_matches("_hanging_sign");
+        return Some(format!("hsign_{wood}_top"));
+    }
+    if base.ends_with("_wall_sign") {
+        let wood = base.trim_end_matches("_wall_sign");
+        let facing = state_prop(state, "facing").unwrap_or("north");
+        return Some(format!("sign_{wood}_{facing}"));
+    }
+    if base.ends_with("_sign") {
+        let wood = base.trim_end_matches("_sign");
+        return Some(format!("sign_{wood}_post"));
+    }
+    if base.ends_with("_wall_banner") {
+        let color = base.trim_end_matches("_wall_banner");
+        let facing = state_prop(state, "facing").unwrap_or("north");
+        return Some(format!("banner_{color}_{facing}"));
+    }
+    if base.ends_with("_banner") {
+        let color = base.trim_end_matches("_banner");
+        return Some(format!("banner_{color}_post"));
+    }
+    if base.ends_with("_bed") {
+        let color = base.trim_end_matches("_bed");
+        return Some(format!("bed_{color}"));
+    }
+    if base.ends_with("_shulker_box") {
+        let color = base.trim_end_matches("_shulker_box");
+        let color = if color.is_empty() { "purple" } else { color };
+        return Some(format!("{color}_wool"));
+    }
+    if base.ends_with("_chain") {
+        return Some("chain_y".to_string());
+    }
+    if base.ends_with("_lightning_rod") {
+        return Some("lightning_rod_y".to_string());
+    }
+    if base == "chest" || base == "trapped_chest" {
+        return Some("chest_like".to_string());
+    }
+    if base == "decorated_pot" {
+        return Some("pot_like".to_string());
+    }
+    if base.ends_with("_copper_golem_statue") {
+        return Some("copper_statue".to_string());
+    }
+    if base.ends_with("_log") || base.ends_with("_stem") {
+        let axis_y = !state.contains('[') || state.contains("axis=y");
+        return Some(if axis_y {
+            base.to_string()
+        } else {
+            format!("{base}_all")
+        });
+    }
+    if let Some(rest) = base.strip_suffix("_wood") {
+        return Some(format!("{rest}_log_all"));
+    }
+    if let Some(rest) = base.strip_suffix("_hyphae") {
+        return Some(format!("{rest}_stem_all"));
+    }
+    Some(base.to_string())
+}
+
+fn ghost_model_index(state: &str) -> Option<u16> {
+    // 优先使用按完整状态生成的“原版精确模型”（形状和贴图都与原版一致）
+    if let Ok(pos) = crate::ghost_exact::GHOST_EXACT.binary_search_by(|(s, _)| s.cmp(&state)) {
+        let key = crate::ghost_exact::GHOST_EXACT[pos].1;
+        if let Some(index) = crate::ghost_models::GHOST_MODEL_KEYS
+            .iter()
+            .position(|k| *k == key)
+        {
+            return Some(index as u16);
+        }
+    }
+    let lookup = |key: &str| -> Option<u16> {
+        crate::ghost_models::GHOST_MODEL_KEYS
+            .iter()
+            .position(|k| *k == key)
+            .map(|index| index as u16)
+    };
+    let candidate = ghost_model_candidate(state)?;
+    if let Some(index) = lookup(candidate.as_str()) {
+        return Some(index);
+    }
+    // 没有专用形状/状态模型时，回退到全量原版方块生成的基础模型（含朝向/轴向变体）。
+    // 这样任何投影里的漏斗、活塞、发射器、投掷器等都不会变成纯色方块。
+    let base = state.split('[').next().unwrap_or(state).trim();
+    let base = base.strip_prefix("minecraft:").unwrap_or(base);
+    if let Some(facing) = state_prop(state, "facing")
+        && let Some(index) = lookup(&format!("base_{base}_f_{facing}"))
+    {
+        return Some(index);
+    }
+    if let Some(axis) = state_prop(state, "axis")
+        && let Some(index) = lookup(&format!("base_{base}_a_{axis}"))
+    {
+        return Some(index);
+    }
+    lookup(&format!("base_{base}"))
+}
+
+/// 把解析结果整理成预览模型（只关心几何，不查物品）
+fn build_model(name: &str, structure: crate::litematic::Structure, simplified: bool) -> Model {
+    let colors: Vec<u32> = structure.palette.iter().map(|text| block_color(text)).collect();
+    let palette_models: Vec<Option<u16>> = structure
+        .palette
+        .iter()
+        .map(|text| ghost_model_index(text))
+        .collect();
+    // 空中和流动形态的水/岩浆都不画虚影；只保留水源/岩浆源位置当“在这里放水”的标记
+    let air: Vec<bool> = structure
+        .palette
+        .iter()
+        .map(|text| crate::is_air_state(text) || crate::is_flowing_fluid_state(text))
+        .collect();
+    // 材料清单：按方块基础名合并（楼梯朝向等状态合并成同一种材料）
+    let mut material_counts: HashMap<String, u64> = HashMap::new();
+    for layer in &structure.layers {
+        for run in layer {
+            let Some(text) = structure.palette.get(run.block as usize) else {
+                continue;
+            };
+            if crate::is_air_state(text) || crate::is_flowing_fluid_state(text) {
+                continue;
+            }
+            let base = text.split('[').next().unwrap_or(text).trim();
+            let base = base.strip_prefix("minecraft:").unwrap_or(base);
+            *material_counts.entry(base.to_string()).or_insert(0) += u64::from(run.len);
+        }
+    }
+    let mut materials: Vec<(String, u64)> = material_counts.into_iter().collect();
+    materials.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut layers: Vec<Vec<Run>> = Vec::with_capacity(structure.layers.len());
+    let mut total = 0u64;
+    for layer in structure.layers {
+        let kept: Vec<Run> = layer
+            .into_iter()
+            .filter(|run| !air.get(run.block as usize).copied().unwrap_or(false))
+            .collect();
+        total += kept.iter().map(|run| u64::from(run.len)).sum::<u64>();
+        layers.push(kept);
+    }
+    let boxes = build_boxes(&layers);
+    // 带贴图虚影最多实例化 TEXTURED_CAP 个方块；大投影按固定步长均匀抽样，保持整体轮廓
+    let stride = if total == 0 {
+        1
+    } else {
+        (total as usize).div_ceil(TEXTURED_CAP).max(1) as u64
+    };
+    let mut preview_blocks: Vec<(u16, u16, u16, u16)> =
+        Vec::with_capacity(TEXTURED_CAP.min(total as usize));
+    let mut all_blocks: Vec<(u16, u16, u16, u16)> = Vec::with_capacity((total as usize).min(300_000));
+    let mut seen = 0u64;
+    'blocks: for (y, layer) in layers.iter().enumerate() {
+        for run in layer {
+            let len = u64::from(run.len);
+            let end = seen + len;
+            if all_blocks.len() < 300_000 {
+                for dx in 0..run.len {
+                    if all_blocks.len() >= 300_000 { break; }
+                    all_blocks.push((run.x + dx, y as u16, run.z, run.block));
+                }
+            }
+            let mut index = seen.div_ceil(stride) * stride;
+            while index < end {
+                preview_blocks.push((
+                    run.x + (index - seen) as u16,
+                    y as u16,
+                    run.z,
+                    run.block,
+                ));
+                if preview_blocks.len() >= TEXTURED_CAP {
+                    break 'blocks;
+                }
+                index += stride;
+            }
+            seen = end;
+        }
+    }
+    // 预分组：按虚影模型下标把带贴图方块排好序，每帧渲染直接按组取，不再重建 BTreeMap
+    let mut grouped: BTreeMap<u16, Vec<(u16, u16, u16)>> = BTreeMap::new();
+    for &(x, y, z, block) in &preview_blocks {
+        if let Some(Some(index)) = palette_models.get(block as usize).copied() {
+            grouped.entry(index).or_default().push((x, y, z));
+        }
+    }
+    let preview_groups: Vec<(u16, Vec<(u16, u16, u16)>)> = grouped.into_iter().collect();
+    let first = layers.iter().position(|layer| !layer.is_empty()).unwrap_or(0);
+    let last = layers
+        .iter()
+        .rposition(|layer| !layer.is_empty())
+        .unwrap_or(0);
+    let mut box_cols: HashMap<(u16, u16), Vec<GhostBox>> = HashMap::new();
+    for b in &boxes {
+        for x in b.x..b.x.saturating_add(b.len) {
+            box_cols.entry((x, b.z)).or_default().push(*b);
+        }
+    }
+    Model {
+        name: name.to_string(),
+        size: structure.size,
+        layers,
+        colors,
+        boxes,
+        palette_models,
+        preview_blocks,
+        preview_groups,
+        all_blocks,
+        first,
+        last,
+        total,
+        simplified,
+        materials,
+        palette: structure.palette,
+        box_cols,
+    }
+}
+
+/// 客户端手持虚影对应方块、按住右键：
+/// - 服务器/单机也装了本模组：交给服务端一次补一小批（原来的 action7）；
+/// - 原版服务器（没装本模组）：客户端直接发原版 use_item_on 包逐格放，
+///   不再要求准星正好穿过虚影，准星指着空气也会找附近对应的虚影格放上去。
+#[derive(Clone, Copy)]
+struct PlaceTarget {
+    world: [i32; 3],
+    block: u16,
+}
+
+static VANILLA_SEQ: AtomicI32 = AtomicI32::new(1);
+/// 原版服务器模式：刚发包还没等到服务器回写世界的位置，避免同一格连发
+static VANILLA_PENDING: Mutex<Vec<([i32; 3], u32)>> = Mutex::new(Vec::new());
+/// 每帧渲染缓存下来的相机（客户端 tick 里 host.camera() 经常取不到）
+static LAST_VIEW: Mutex<Option<([f64; 3], f32, f32)>> = Mutex::new(None);
+
+fn held_item_key(host: &dyn ClientHost) -> Option<ItemKey> {
+    let player = host.local_player()?;
+    let living = host.living(player.entity())?;
+    let stack = living.hand_item(host, Hand::Main)?;
+    if stack.count() <= 0 {
+        return None;
+    }
+    Some(stack.item())
+}
+
+/// 调色板里哪些方块 == 当前手持物品能放出来的方块
+fn palette_matches_held(host: &dyn ClientHost, model: &Model, held: ItemKey) -> Vec<bool> {
+    palette_item_list(host, model)
+        .iter()
+        .map(|item| *item == Some(held))
+        .collect()
+}
+
+/// 准星指着空气时：在视线前方附近找一颗“手持方块对应的、还没放好的虚影格”。
+/// 越靠近准星射线、越近优先；服务器模式允许找远一点，原版发包模式会被原版触距限制。
+fn find_ghost_near_ray(
+    host: &dyn ClientHost,
+    model: &Model,
+    origin: [i32; 3],
+    eye: [f64; 3],
+    yaw_deg: f32,
+    pitch_deg: f32,
+    matches: &[bool],
+    whole: bool,
+    layer: usize,
+    max_dist: f64,
+    max_perp: f64,
+) -> Option<PlaceTarget> {
+    let eye = player_reach_eye(host, eye);
+    let yaw = f64::from(yaw_deg).to_radians();
+    let pitch = f64::from(pitch_deg).to_radians();
+    let (sin_yaw, cos_yaw) = yaw.sin_cos();
+    let (sin_pitch, cos_pitch) = pitch.sin_cos();
+    let dir = [
+        -sin_yaw * cos_pitch,
+        -sin_pitch,
+        cos_yaw * cos_pitch,
+    ];
+    let placed_guard = lock(&PLACED);
+    let placed_same = placed_guard.0.as_ref() == Some(&placed_key(model, origin));
+    let world_level = host.local_player().and_then(|p| p.entity().level(host));
+    let states = palette_states(host, model);
+    let mut best: Option<(PlaceTarget, f64)> = None;
+    let top_layer = model.layers.len().saturating_sub(1);
+    let only_layer = layer.min(top_layer);
+    for &(lx, ly, lz, block) in &model.all_blocks {
+        // 单层模式（含自动升层）只能放当前层的虚影，绝不提前放上层/下层
+        if !whole && ly as usize != only_layer {
+            continue;
+        }
+        if !matches.get(block as usize).copied().unwrap_or(false) {
+            continue;
+        }
+        if placed_same && placed_guard.1.contains(&(lx, ly, lz)) {
+            continue;
+        }
+        let world = [
+            origin[0] + lx as i32,
+            origin[1] + ly as i32,
+            origin[2] + lz as i32,
+        ];
+        // 世界里已经是同种方块（朝向状态可能不同）就算放好，避免漏斗/箱子重复放
+        if let (Some(level), Some(target)) = (world_level, states.get(block as usize).copied().flatten())
+            && let Some(actual) = level.block_state(host, world)
+            && (actual == target || actual.block().id(host) == target.block().id(host))
+        {
+            continue;
+        }
+        let center = [
+            world[0] as f64 + 0.5,
+            world[1] as f64 + 0.5,
+            world[2] as f64 + 0.5,
+        ];
+        let v = [
+            center[0] - eye[0],
+            center[1] - eye[1],
+            center[2] - eye[2],
+        ];
+        let along = v[0] * dir[0] + v[1] * dir[1] + v[2] * dir[2];
+        let len2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+        // 只找真正伸手够得着的（到眼睛的距离），不是沿视线能瞄到多远
+        if along < 0.1 || len2 > max_dist * max_dist {
+            continue;
+        }
+        let perp2 = len2 - along * along;
+        // 准星旁边很窄的一圈才算“对着这片空气”，避免乱放旁边的虚影
+        if perp2 > max_perp * max_perp {
+            continue;
+        }
+        let score = perp2 + along * 0.03;
+        if best.as_ref().is_none_or(|(_, s)| score < *s) {
+            best = Some((PlaceTarget { world, block }, score));
+        }
+    }
+    best.map(|(t, _)| t)
+}
+
+/// 从玩家真实眼睛沿视线做体素 DDA，返回准星第一个命中的“手持方块对应的、未放置的虚影”。
+/// 与渲染/高亮用的相机射线分开：第三人称相机在身后时自动放置仍按玩家真实视线算，
+/// 不会先打到相机和人物之间的虚影，也不会被别的方块类型的虚影挡住。
+fn raycast_ghost_for_auto(
+    host: &dyn ClientHost,
+    model: &Model,
+    origin: [i32; 3],
+    view_eye: [f64; 3],
+    yaw_deg: f32,
+    pitch_deg: f32,
+    matches: &[bool],
+    whole: bool,
+    layer: usize,
+    max_dist: f64,
+) -> Option<PlaceTarget> {
+    let yaw = f64::from(yaw_deg).to_radians();
+    let pitch = f64::from(pitch_deg).to_radians();
+    let (sin_yaw, cos_yaw) = yaw.sin_cos();
+    let (sin_pitch, cos_pitch) = pitch.sin_cos();
+    let dir = [-sin_yaw * cos_pitch, -sin_pitch, cos_yaw * cos_pitch];
+    if dir.iter().all(|v| v.abs() < 1e-6) {
+        return None;
+    }
+    let pos = player_reach_eye(host, view_eye);
+    let mut bx = pos[0].floor() as i32;
+    let mut by = pos[1].floor() as i32;
+    let mut bz = pos[2].floor() as i32;
+    let step = |d: f64| -> i32 {
+        if d > 0.0 { 1 } else if d < 0.0 { -1 } else { 0 }
+    };
+    let (sx, sy, sz) = (step(dir[0]), step(dir[1]), step(dir[2]));
+    let delta = |d: f64| -> f64 {
+        if d.abs() < 1e-9 { f64::INFINITY } else { (1.0 / d).abs() }
+    };
+    let (tdx, tdy, tdz) = (delta(dir[0]), delta(dir[1]), delta(dir[2]));
+    let first = |p: f64, cell: i32, d: f64, s: i32| -> f64 {
+        if d.abs() < 1e-9 {
+            f64::INFINITY
+        } else if s > 0 {
+            ((cell + 1) as f64 - p) / d
+        } else {
+            (p - cell as f64) / -d
+        }
+    };
+    let mut tmx = first(pos[0], bx, dir[0], sx);
+    let mut tmy = first(pos[1], by, dir[1], sy);
+    let mut tmz = first(pos[2], bz, dir[2], sz);
+    let mut t = 0.0f64;
+    let placed_guard = lock(&PLACED);
+    let placed_same = placed_guard.0.as_ref() == Some(&placed_key(model, origin));
+    let world_level = host.local_player().and_then(|p| p.entity().level(host));
+    let states = palette_states(host, model);
+    let top_layer = model.layers.len().saturating_sub(1);
+    for _ in 0..96 {
+        if t > max_dist {
+            break;
+        }
+        let lx = bx - origin[0];
+        let ly = by - origin[1];
+        let lz = bz - origin[2];
+        if lx >= 0
+            && lz >= 0
+            && (lx as usize) < model.size[0] as usize
+            && (lz as usize) < model.size[2] as usize
+            && ly >= 0
+            && (ly as usize) < model.layers.len()
+            && (whole || ly as usize == layer.min(top_layer))
+            && let Some(block) = ghost_block_at(model, lx as u16, ly as u16, lz as u16)
+            && matches.get(block as usize).copied().unwrap_or(false)
+            && !(placed_same && placed_guard.1.contains(&(lx as u16, ly as u16, lz as u16)))
+        {
+            let world = [bx, by, bz];
+            if let (Some(level), Some(target)) = (world_level, states.get(block as usize).copied().flatten())
+                && let Some(actual) = level.block_state(host, world)
+                && (actual == target || actual.block().id(host) == target.block().id(host))
+            {
+                // already placed with possibly different facing; skip this cell
+                // fall through to DDA advance below
+                if tmx <= tmy && tmx <= tmz { t = tmx; tmx += tdx; bx += sx; }
+                else if tmy <= tmz { t = tmy; tmy += tdy; by += sy; }
+                else { t = tmz; tmz += tdz; bz += sz; }
+                continue;
+            }
+            let center = [world[0] as f64 + 0.5, world[1] as f64 + 0.5, world[2] as f64 + 0.5];
+            let dv = [center[0] - pos[0], center[1] - pos[1], center[2] - pos[2]];
+            if dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2] <= AUTO_REACH * AUTO_REACH {
+                return Some(PlaceTarget { world, block });
+            }
+        }
+        if tmx <= tmy && tmx <= tmz {
+            t = tmx;
+            tmx += tdx;
+            bx += sx;
+        } else if tmy <= tmz {
+            t = tmy;
+            tmy += tdy;
+            by += sy;
+        } else {
+            t = tmz;
+            tmz += tdz;
+            bz += sz;
+        }
+        let past = bx < origin[0] && sx <= 0
+            || bz < origin[2] && sz <= 0
+            || by < origin[1] && sy <= 0;
+        let beyond = bx >= origin[0] + model.size[0] as i32 && sx >= 0
+            || bz >= origin[2] + model.size[2] as i32 && sz >= 0
+            || by >= origin[1] + model.layers.len() as i32 && sy >= 0;
+        if past || beyond {
+            break;
+        }
+    }
+    None
+}
+
+fn push_varint(out: &mut Vec<u8>, value: i32) {
+    let mut v = value as u32;
+    loop {
+        if v & !0x7F == 0 {
+            out.push(v as u8);
+            break;
+        }
+        out.push(((v & 0x7F) | 0x80) as u8);
+        v >>= 7;
+    }
+}
+
+fn pack_block_pos(p: [i32; 3]) -> i64 {
+    ((i64::from(p[0]) & 0x3FF_FFFF) << 38)
+        | ((i64::from(p[2]) & 0x3FF_FFFF) << 12)
+        | (i64::from(p[1]) & 0xFFF)
+}
+
+/// 右键会打开界面/触发交互的方块：自动发包放置时不能拿它当点击面，
+/// 否则 use_item_on 会变成“打开箱子/工作台/炉子”，而不是把新方块贴上去。
+fn support_is_interactive(id: &str) -> bool {
+    let id = id.strip_prefix("minecraft:").unwrap_or(id);
+    if id.contains("chest") || id.contains("shulker_box") || id.contains("barrel") {
+        return true;
+    }
+    if id.ends_with("_door") || id.contains("trapdoor") || id.contains("fence_gate") || id.ends_with("_button") {
+        return true;
+    }
+    if id.contains("_sign") || id.contains("_banner") || id.ends_with("_bed") {
+        return true;
+    }
+    matches!(
+        id,
+        "crafting_table" | "furnace" | "blast_furnace" | "smoker" | "anvil" | "chipped_anvil"
+            | "damaged_anvil" | "enchanting_table" | "brewing_stand" | "beacon" | "note_block"
+            | "jukebox" | "lever" | "lectern" | "loom" | "cartography_table" | "fletching_table"
+            | "grindstone" | "smithing_table" | "stonecutter" | "bell" | "composter"
+            | "respawn_anchor" | "cake" | "flower_pot" | "command_block" | "chain_command_block"
+            | "repeating_command_block" | "structure_block" | "jigsaw" | "trapped_chest"
+            | "ender_chest" | "crafter"
+    )
+}
+
+/// 只允许这些普通建筑/地形方块作为远程服发包的点击附着面（右键放方块只会放置，不会开界面）
+fn support_is_safe(host: &dyn ClientHost, state: BlockState, id: &str) -> bool {
+    let short = id.strip_prefix("minecraft:").unwrap_or(id);
+    if matches!(short, "hopper" | "dispenser" | "dropper") {
+        return true;
+    }
+    if host.block_states().has_block_entity(state) == Some(true) {
+        return false;
+    }
+    if matches!(
+        short,
+        "stone" | "cobblestone" | "mossy_cobblestone" | "smooth_stone" | "dirt" | "grass_block"
+            | "coarse_dirt" | "rooted_dirt" | "podzol" | "mycelium" | "mud" | "clay" | "sand"
+            | "red_sand" | "gravel" | "sandstone" | "red_sandstone" | "andesite" | "diorite"
+            | "granite" | "tuff" | "calcite" | "dripstone_block" | "deepslate" | "cobbled_deepslate"
+            | "netherrack" | "soul_sand" | "soul_soil" | "basalt" | "blackstone" | "end_stone"
+            | "obsidian" | "glass" | "glowstone" | "prismarine" | "bricks" | "nether_bricks"
+            | "end_stone_bricks" | "quartz_block" | "ice" | "packed_ice" | "snow_block"
+    ) {
+        return true;
+    }
+    const SUFFIXES: &[&str] = &[
+        "_planks", "_log", "_wood", "_stem", "_hyphae", "_leaves", "_wool", "_concrete",
+        "_concrete_powder", "_terracotta", "_bricks", "_tiles", "_glass", "_slab", "_stairs",
+        "_stone", "_sandstone", "_deepslate", "_basalt", "_blackstone", "_prismarine",
+        "_quartz", "_copper", "_mud", "_purpur", "_netherrack",
+    ];
+    SUFFIXES.iter().any(|suffix| short.ends_with(suffix))
+}
+
+/// 只允许这些普通建筑/地形方块作为远程服发包的点击附着面（右键放方块只会放置，不会开界面）
+fn support_is_safe_placeholder() {}
+/// 原版服务器兼容：替目标虚影格找一面能点的相邻实体方块，发 use_item_on
+fn vanilla_try_place(
+    host: &mut dyn ClientHost,
+    model: &Model,
+    target: PlaceTarget,
+    eye: [f64; 3],
+    tick_now: u32,
+) -> bool {
+    let Some(player) = host.local_player() else { return false; };
+    let Some(level) = player.entity().level(host) else { return false; };
+    let eye = player.entity().eye_position(host).unwrap_or(eye);
+    let p = target.world;
+    // 只放生存触距 4.5 格以内的格（眼睛到目标方块中心）
+    let tc = [p[0] as f64 + 0.5, p[1] as f64 + 0.5, p[2] as f64 + 0.5];
+    let dv = [tc[0] - eye[0], tc[1] - eye[1], tc[2] - eye[2]];
+    if dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2] > AUTO_REACH * AUTO_REACH {
+        return false;
+    }
+    // 世界已经是目标状态或同种方块（箱子朝向/双箱类型等状态会随放置方向变化）：不用发
+    if let Some(text) = model.palette.get(target.block as usize)
+        && let Some(target_state) = host.block_state_id(text)
+        && let Some(actual) = level.block_state(host, p)
+    {
+        if actual == target_state
+            || actual.block().id(host) == target_state.block().id(host)
+        {
+            return false;
+        }
+    }
+    // 目标格必须可替换（空气、草、雪层、水等）
+    if let Some(cur) = level.block_state(host, p)
+        && host.block_states().replaceable(cur) != Some(true)
+    {
+        return false;
+    }
+    // 不要往玩家身体里放
+    let feet_y = eye[1] - 1.62;
+    let cx = p[0] as f64 + 0.5;
+    let cy = p[1] as f64;
+    let cz = p[2] as f64 + 0.5;
+    if (cx - eye[0]).abs() < 0.42
+        && (cz - eye[2]).abs() < 0.42
+        && cy + 1.0 > feet_y
+        && cy < feet_y + 1.85
+    {
+        return false;
+    }
+    // 去重：刚刚发过、还没回写的格先跳过
+    {
+        let mut pending = lock(&VANILLA_PENDING);
+        pending.retain(|(_, t)| tick_now.wrapping_sub(*t) < 40);
+        if pending.iter().any(|(pos, _)| *pos == p) {
+            return false;
+        }
+    }
+    // 六面：face 与贴着的面（点击位置 + 法线 = 目标格）
+    // (face, normal, cursor)
+    const FACES: [(i32, [i32; 3], [f32; 3]); 6] = [
+        (1, [0, 1, 0], [0.5, 1.0, 0.5]),   // UP
+        (0, [0, -1, 0], [0.5, 0.0, 0.5]),  // DOWN
+        (2, [0, 0, -1], [0.5, 0.5, 0.0]),  // NORTH
+        (3, [0, 0, 1], [0.5, 0.5, 1.0]),   // SOUTH
+        (4, [-1, 0, 0], [0.0, 0.5, 0.5]),  // WEST
+        (5, [1, 0, 0], [1.0, 0.5, 0.5]),   // EAST
+    ];
+    let mut best: Option<(i32, [i32; 3], [f32; 3])> = None;
+    for (face, normal, cursor) in FACES {
+        let q = [p[0] - normal[0], p[1] - normal[1], p[2] - normal[2]];
+        let Some(state) = level.block_state(host, q) else { continue; };
+        if host.block_states().replaceable(state) != Some(false) {
+            continue;
+        }
+        let sid = state.block().id(host);
+        if support_is_interactive(&sid) {
+            continue;
+        }
+        // 远程服兼容：只点确认“右键不会触发交互”的普通建筑方块当附着面，
+        // 不再用黑名单猜——漏掉一个功能方块就会把界面打开
+        if !support_is_safe(host, state, &sid) {
+            continue;
+        }
+        let center = [q[0] as f64 + 0.5, q[1] as f64 + 0.5, q[2] as f64 + 0.5];
+        let dx = center[0] - eye[0];
+        let dy = center[1] - eye[1];
+        let dz = center[2] - eye[2];
+        let dist2 = dx * dx + dy * dy + dz * dz;
+        // 原版生存/创造方块交互距离约 4.5 格，留一点余量
+        if dist2 > 4.35 * 4.35 {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(_, bq, _)| {
+            let bc = [bq[0] as f64 + 0.5, bq[1] as f64 + 0.5, bq[2] as f64 + 0.5];
+            dist2
+                < (bc[0] - eye[0]).powi(2) + (bc[1] - eye[1]).powi(2) + (bc[2] - eye[2]).powi(2)
+        }) {
+            best = Some((face, q, cursor));
+        }
+    }
+    let Some((face, clicked, cursor)) = best else {
+        return false;
+    };
+    let seq = VANILLA_SEQ.fetch_add(1, Ordering::Relaxed).max(0);
+    let mut body = Vec::with_capacity(40);
+    push_varint(&mut body, 0); // main hand
+    body.extend_from_slice(&pack_block_pos(clicked).to_be_bytes());
+    push_varint(&mut body, face);
+    for c in cursor {
+        body.extend_from_slice(&c.to_be_bytes());
+    }
+    body.push(0); // inside
+    body.push(0); // world border
+    push_varint(&mut body, seq);
+    let Ok(id) = mod_api::Identifier::parse("minecraft:use_item_on") else { return false; };
+    let packet = mod_api::ServerboundPlayPacket::new(id, body);
+    if host.send_packet(packet).is_ok() {
+        // 远程原版服有时不回放放置音效：客户端本地补一个方块自己的放置音
+        if let Some(text) = model.palette.get(target.block as usize)
+            && let Some(target_state) = host.block_state_id(text)
+            && let Some(snd) = host.block_states().sound(target_state)
+        {
+            let pos = [p[0] as f64 + 0.5, p[1] as f64 + 0.5, p[2] as f64 + 0.5];
+            let play = SoundPlay::at(&snd.place, SoundSource::Blocks, pos)
+                .with_volume(((snd.volume + 1.0) * 0.5).clamp(0.1, 1.0))
+                .with_pitch((snd.pitch * 0.8).clamp(0.5, 2.0));
+            let _ = host.play_local_sound(&play, 0);
+        }
+        lock(&VANILLA_PENDING).push((p, tick_now));
+        // 立刻把这一格记成已放，避免服务器方块回写慢时对同一格重复发包（功能方块会反复打开界面）
+        if let Some(origin) = *lock(&ORIGIN) {
+            let key = placed_key(model, origin);
+            let lx = p[0] - origin[0];
+            let ly = p[1] - origin[1];
+            let lz = p[2] - origin[2];
+            if lx >= 0 && ly >= 0 && lz >= 0 {
+                let mut guard = lock(&PLACED);
+                if guard.0.as_ref() != Some(&key) {
+                    guard.0 = Some(key);
+                    guard.1.clear();
+                    guard.2 = 0;
+                }
+                guard.1.insert((lx as u16, ly as u16, lz as u16));
+            }
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// 这一层的每一格在世界里都已经是蓝图目标状态（含水源位置）
+fn layer_finished(host: &dyn ClientHost, model: &Model, origin: [i32; 3], layer: usize) -> bool {
+    let Some(player) = host.local_player() else { return false; };
+    let Some(level) = player.entity().level(host) else { return false; };
+    let Some(runs) = model.layers.get(layer) else { return false; };
+    for run in runs {
+        let Some(text) = model.palette.get(run.block as usize) else { continue; };
+        let Some(target) = host.block_state_id(text) else { continue; };
+        let target_id = target.block().id(host);
+        for dx in 0..run.len {
+            let p = [
+                origin[0] + run.x as i32 + dx as i32,
+                origin[1] + layer as i32,
+                origin[2] + run.z as i32,
+            ];
+            // 只比对方块种类：楼梯/栅栏/箱子/水源等状态会随周围环境变化，
+            // 按完整状态比对会导致这一层永远“没搭完”或误判
+            match level.block_state(host, p) {
+                Some(actual) if actual.block().id(host) == target_id => {}
+                None if level.is_loaded(host, p) => return false,
+                None => return false,
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+fn auto_place_tick(host: &mut dyn ClientHost) {
+    // 服务器模式：只保留虚影显示，关闭全部自动放置/自动升层
+    if !personal_world(host) {
+        return;
+    }
+    let ui = lock(&UI).clone().unwrap_or_default();
+    if ui.screen != Screen::Closed || !ui.preview || !ui.auto_place {
+        return;
+    }
+    // 分层搭建 + 自动升层：当前层的方块全部和世界一致后，自动翻到下一层继续自动放置
+    if !ui.whole && ui.auto_layer {
+        let tick_l = TICK_NO.load(Ordering::Relaxed);
+        if tick_l % 10 == 0
+            && let Some(model) = lock(&MODEL).clone()
+            && let Some(origin) = current_origin(host, &model)
+        {
+            let layer = ui.layer.min(model.layers.len().saturating_sub(1));
+            if layer_finished(host, &model, origin, layer) {
+                let next = (layer + 1).min(model.layers.len().saturating_sub(1));
+                if next != layer
+                    && let Some(ui_mut) = lock(&UI).as_mut()
+                    && ui_mut.layer == layer
+                {
+                    ui_mut.layer = next;
+                }
+            }
+        }
+    }
+    // 打开「自动放置」后不需要按右键：手里拿着虚影对应的方块就会自动补上
+    // 速度仍按原版放置间隔：放置 1 格后冷却 4 tick（约 5 格/秒）
+    let credit_now = {
+        let mut cooldown = lock(&AUTO_COOLDOWN);
+        if *cooldown > 0 {
+            *cooldown -= 1;
+        }
+        let mut c = lock(&AUTO_CREDIT);
+        if *cooldown == 0 && *c == 0 {
+            *c = 1;
+        }
+        *c
+    };
+    let Some(model) = lock(&MODEL).clone() else {
+        return;
+    };
+    let Some(origin) = current_origin(host, &model) else {
+        return;
+    };
+    // 当前手持的方块决定这一轮要补哪一类虚影
+    let Some(held) = held_item_key(host) else {
+        return;
+    };
+    let matches = palette_matches_held(host, &model, held);
+    if !matches.iter().any(|m| *m) {
+        return;
+    }
+    let Some((eye, yaw_deg, pitch_deg)) = *lock(&LAST_VIEW) else {
+        return;
+    };
+    // 触距一律从玩家真实眼睛算（不是相机位置），这样第三人称也能正确放置
+    let reach_eye = player_reach_eye(host, eye);
+    // 上一次发出的放置还没被世界确认时先不再发下一格：客户端/服务器卡顿时不会在队列里
+    // 积压一堆请求，等服务器恢复后一次性全放出来
+    let tick_wait = TICK_NO.load(Ordering::Relaxed);
+    {
+        let mut pending = lock(&AUTO_PENDING);
+        pending.retain(|(_, _, _, t)| tick_wait.wrapping_sub(*t) <= 20);
+        if !pending.is_empty() {
+            return;
+        }
+    }
+    // 优先按玩家真实视线直接命中准星虚影；没命中再找准星旁边很窄范围里的对应虚影
+    let aimed = raycast_ghost_for_auto(
+        host, &model, origin, eye, yaw_deg, pitch_deg, &matches, ui.whole, ui.layer, AUTO_REACH,
+    );
+    if !server_here() {
+        // 原版服务器：不需要服务端装模组，客户端直接发包放眼前够得着的对应虚影
+        if credit_now == 0 {
+            return;
+        }
+        let target = aimed.or_else(|| find_ghost_near_ray(host, &model, origin, eye, yaw_deg, pitch_deg, &matches, ui.whole, ui.layer, AUTO_REACH, 1.5));
+        if let Some(target) = target {
+            let tick_now = TICK_NO.load(Ordering::Relaxed);
+            if vanilla_try_place(host, &model, target, reach_eye, tick_now) {
+                *lock(&AUTO_CREDIT) = 0;
+                *lock(&AUTO_COOLDOWN) = 4;
+            }
+        }
+        return;
+    }
+    let target = aimed.or_else(|| find_ghost_near_ray(host, &model, origin, eye, yaw_deg, pitch_deg, &matches, ui.whole, ui.layer, AUTO_REACH, 1.5));
+    let Some(target) = target else {
+        return;
+    };
+    let pos = target.world;
+    let block = target.block;
+    let Some(state) = model.palette.get(block as usize).cloned() else {
+        return;
+    };
+    // 触距只有 4.5 格，扫描半径 5 就够；速度与原版按住右键一致（每 4 tick 放 1 格）
+    const RADIUS: i32 = 5;
+    const MAX_BATCH: usize = 1;
+    let placed_guard = lock(&PLACED);
+    let placed_same = placed_guard.0.as_ref() == Some(&placed_key(&model, origin));
+    let lx0 = pos[0] - origin[0];
+    let ly0 = pos[1] - origin[1];
+    let lz0 = pos[2] - origin[2];
+    let mut cells: Vec<([i32; 3], i32)> = vec![(pos, 0)];
+    for dz in -RADIUS..=RADIUS {
+        for dx in -RADIUS..=RADIUS {
+            let lx = lx0 + dx;
+            let lz = lz0 + dz;
+            if lx < 0 || lz < 0 || lx >= model.size[0] || lz >= model.size[2] {
+                continue;
+            }
+            let Some(column) = model.box_cols.get(&(lx as u16, lz as u16)) else {
+                continue;
+            };
+            for b in column {
+                if b.block != block {
+                    continue;
+                }
+                for ly in b.y0..b.y1 {
+                    let dy = ly as i32 - ly0;
+                    if dy < -RADIUS || dy > RADIUS {
+                        continue;
+                    }
+                    let dist = (dx * dx + dy * dy + dz * dz).min(i32::MAX);
+                    if dist > RADIUS * RADIUS {
+                        continue;
+                    }
+                    if placed_same && placed_guard.1.contains(&(lx as u16, ly, lz as u16)) {
+                        continue;
+                    }
+                    // 生存触距：从玩家眼睛到该格中心的距离必须在 4.5 格以内
+                    let wx = origin[0] + lx;
+                    let wy = origin[1] + ly as i32;
+                    let wz = origin[2] + lz;
+                    let cx = wx as f64 + 0.5 - reach_eye[0];
+                    let cy = wy as f64 + 0.5 - reach_eye[1];
+                    let cz = wz as f64 + 0.5 - reach_eye[2];
+                    if cx * cx + cy * cy + cz * cz > AUTO_REACH * AUTO_REACH {
+                        continue;
+                    }
+                    cells.push(([wx, wy, wz], dist));
+                }
+            }
+        }
+    }
+    drop(placed_guard);
+    // 跳过刚发出去、服务端世界还没回写的格，避免同一格重复请求和重复音效
+    let tick_now = TICK_NO.load(Ordering::Relaxed);
+    let mut pending = lock(&AUTO_PENDING);
+    if !pending.is_empty() {
+        pending.retain(|(_, _, _, sent)| tick_now.wrapping_sub(*sent) <= 20);
+        cells.retain(|(p, _)| !pending.iter().any(|(_, world, _, _)| world == p));
+    }
+    drop(pending);
+    cells.sort_by_key(|(_, dist)| *dist);
+    cells.dedup_by_key(|(p, _)| *p);
+    cells.truncate(credit_now.min(MAX_BATCH as u32) as usize);
+    if cells.is_empty() {
+        return;
+    }
+    let sending = cells.len() as u32;
+    let coords = format!("F|{}", cells
+        .iter()
+        .map(|(p, _)| format!("{},{},{}", p[0], p[1], p[2]))
+        .collect::<Vec<_>>()
+        .join("|"));
+    let req = crate::bridge::Request {
+        action: 7,
+        origin_x: pos[0],
+        origin_y: pos[1],
+        origin_z: pos[2],
+        target_state: state,
+        replacement: coords,
+        ..Default::default()
+    };
+    if crate::bridge::send(host, &req) {
+        let _ = sending;
+        *lock(&AUTO_CREDIT) = 0;
+        *lock(&AUTO_COOLDOWN) = 4;
+        let mut pending = lock(&AUTO_PENDING);
+        for (p, _) in &cells {
+            let local = (
+                (p[0] - origin[0]).clamp(0, u16::MAX as i32) as u16,
+                (p[1] - origin[1]).clamp(0, u16::MAX as i32) as u16,
+                (p[2] - origin[2]).clamp(0, u16::MAX as i32) as u16,
+            );
+            pending.push((local, *p, block, tick_now));
+        }
+    }
+}
+
+/// 把当前本地投影/落点/单层状态同步给服务端保存（重进存档可恢复）
+fn sync_preview_tick(host: &mut dyn ClientHost) {
+    let Some(model) = lock(&MODEL).clone() else {
+        return;
+    };
+    let Some(origin) = *lock(&ORIGIN) else {
+        return;
+    };
+    let ui = lock(&UI).clone().unwrap_or_default();
+    let layer = if ui.whole { -1 } else { ui.layer.min(model.layers.len().saturating_sub(1)) as i32 };
+    let key = (model.name.clone(), origin, layer);
+    if *lock(&LAST_SYNC) == Some(key.clone()) {
+        return;
+    }
+    let req = crate::bridge::Request {
+        action: 8,
+        name: key.0.clone(),
+        origin_x: origin[0],
+        origin_y: origin[1],
+        origin_z: origin[2],
+        layer,
+        ..Default::default()
+    };
+    if crate::bridge::send(host, &req) {
+        *lock(&LAST_SYNC) = Some(key);
+    }
+}
+
+/// 客户端 tick：文件 IO 和解析都在这里推进（每 tick 一点，不卡帧）
+/// 调整位置页面：按住 X/Y/Z 的 −/＋ 按钮超过 0.3 秒后每 4 tick 连续移动，解决长距离只能疯狂点的问题
+fn placement_hold_tick(host: &mut dyn ClientHost, tick_no: u32) {
+    let screen = lock(&UI).as_ref().map(|u| u.screen).unwrap_or(Screen::Closed);
+    if screen != Screen::Placement {
+        *lock(&REPEAT_HOLD) = None;
+        return;
+    }
+    let pressed = *lock(&PRESS);
+    let Some((_, target)) = pressed.filter(|(_, t)| {
+        matches!(t, Target::Button(Btn::MoveX(_) | Btn::MoveY(_) | Btn::MoveZ(_)))
+    }) else {
+        *lock(&REPEAT_HOLD) = None;
+        return;
+    };
+    let mut hold = lock(&REPEAT_HOLD);
+    match *hold {
+        Some((t, start, last)) if t == target => {
+            if tick_no.saturating_sub(start) >= 25 && tick_no.saturating_sub(last) >= 4 {
+                drop(hold);
+                act(host, target);
+                if let Some(v) = lock(&REPEAT_HOLD).as_mut() {
+                    v.2 = tick_no;
+                }
+            }
+        }
+        _ => *hold = Some((target, tick_no, tick_no)),
+    }
+}
+
+pub fn tick(host: &mut dyn ClientHost) {
+    TICK_NO.fetch_add(1, Ordering::Relaxed);
+
+    let tick_no = TICK_NO.load(Ordering::Relaxed);
+    // 自动卸载回执：先退出可能残留的灵魂出窍，再确认服务端清理活动投影
+    if AUTO_UNLOAD_HAD_SPIRIT.swap(false, Ordering::Relaxed) {
+        let req = crate::bridge::Request { action: 21, ..Default::default() };
+        let _ = crate::bridge::send(host, &req);
+    }
+    if AUTO_UNLOAD_ACK.swap(false, Ordering::Relaxed) {
+        let req = crate::bridge::Request { action: 22, ..Default::default() };
+        let _ = crate::bridge::send(host, &req);
+    }
+    placement_hold_tick(host, tick_no);
+    spirit_tick(host);
+    auto_place_tick(host);
+    if tick_no % 10 == 0 {
+        sync_preview_tick(host);
+    }
+    scan_placed_tick(host);
+    if tick_no % 10 == 0 {
+        refresh_local_panel(host);
+    }
+    verify_tick(host);
+    client_save_tick(host);
+    let retry = lock(&FILES).is_none() && tick_no % 100 == 0;
+    if WANT_LIST.swap(false, Ordering::Relaxed) || retry {
+        let listed = list_files(host);
+        let empty = listed.is_empty();
+        *lock(&FILES) = Some(listed);
+        let _ = empty;
+        {
+            let mut cached = lock(&UI);
+            let ui = cached.get_or_insert_with(Ui::default);
+            if ui.pick >= files().len() {
+                ui.pick = 0;
+            }
+        }
+    }
+
+    if let Some(name) = lock(&WANT).take() {
+        begin_load(host, &name);
+    }
+
+    // parser 先取出来再动：既不长时间占着锁，被掐断时也不会留下死锁
+    let Some(mut parsing) = lock(&PARSING).take() else {
+        return;
+    };
+    parsing.ticks += 1;
+    let mut budget = PARSE_BUDGET;
+    let done = match parsing.parser.step(&mut budget) {
+        Ok(done) => done,
+        Err(err) => {
+            set_status(format!("解析失败：{err}"), true);
+            SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
+            return;
+        }
+    };
+    parsing.progress = parsing.parser.progress();
+    if !done {
+        *lock(&PARSING) = Some(parsing);
+        return;
+    }
+    let Some(structure) = parsing.parser.take() else {
+        return;
+    };
+    let name = parsing.name.clone();
+    let dropped = parsing.parser.runs_dropped;
+    let (rot, mirror) = (*lock(&ROT), *lock(&MIRROR));
+    let structure = crate::litematic::transform(structure, rot, mirror);
+    *lock(&VERIFY) = None;
+    let model = build_model(&name, structure, dropped > 0);
+    if dropped > 0 {
+        set_status("预览已简化（投影太大）", false);
+    } else {
+        set_status(String::new(), false);
+    }
+    let restored = lock(&RESTORE).take().filter(|r| r.source == name);
+    {
+        let mut cached = lock(&UI);
+        let ui = cached.get_or_insert_with(Ui::default);
+        ui.layer = model.first;
+        ui.preview = true;
+        ui.whole = true;
+        if let Some(r) = &restored {
+            if r.layer >= 0 {
+                ui.layer = (r.layer as usize).min(model.layers.len().saturating_sub(1));
+                ui.whole = false;
+            }
+        }
+    }
+    let model = Arc::new(model);
+    // 重进存档恢复上次落点；新投影默认放在玩家身前
+    *lock(&ORIGIN) = if let Some(r) = restored {
+        Some(r.origin)
+    } else {
+        front_origin(host, &model)
+    };
+    *lock(&STEP) = 1;
+    *lock(&MODEL) = Some(model);
+    *lock(&PALETTE_STATES) = None;
+    *lock(&PALETTE_ITEMS) = None;
+    *lock(&AUTO_PENDING) = Vec::new();
+    *lock(&VERIFY) = None;
+    // 在文件列表选中蓝图后：解析完立刻进入灵魂出窍，方便飞着对准落点
+    if SPIRIT_AFTER_LOAD.swap(false, Ordering::Relaxed) && !start_spirit(host) {
+        set_screen(Screen::Placement);
+    }
+}
+
+// ── 落点 ──────────────────────────────────────────────────────────────
+
+/// 身前落点（与服务端 place_origin 的“身前空地”规则一致）
+fn front_origin(host: &dyn ClientHost, model: &Model) -> Option<[i32; 3]> {
+    let player = host.local_player()?;
+    let entity = player.entity();
+    let position = entity.position(host)?;
+    let base = [
+        position[0].floor() as i32,
+        position[1].floor() as i32,
+        position[2].floor() as i32,
+    ];
+    let floor_y = base[1] - model.first as i32;
+    let facing = entity
+        .view_vector(host)
+        .map(|vector| [vector[0], vector[2]])
+        .filter(|flat| flat[0].abs() + flat[1].abs() > 1e-3)
+        .unwrap_or([0.0, 1.0]);
+    let (axis, forward) = if facing[0].abs() >= facing[1].abs() {
+        (0usize, facing[0] > 0.0)
+    } else {
+        (2usize, facing[1] > 0.0)
+    };
+    let side = if axis == 0 { 2usize } else { 0usize };
+    let mut origin = [0i32; 3];
+    origin[1] = floor_y;
+    origin[axis] = if forward {
+        base[axis] + 2
+    } else {
+        base[axis] - model.size[axis].max(1) - 1
+    };
+    // 默认整栋放在身前一侧，不以玩家为中心左右摊开
+    origin[side] = base[side];
+    Some(origin)
+}
+
+/// 以玩家脚底为底面中心
+fn center_origin(host: &dyn ClientHost, model: &Model) -> Option<[i32; 3]> {
+    let position = host.local_player()?.entity().position(host)?;
+    let base = [
+        position[0].floor() as i32,
+        position[1].floor() as i32,
+        position[2].floor() as i32,
+    ];
+    Some([
+        base[0] - model.size[0] / 2,
+        base[1] - model.first as i32,
+        base[2] - model.size[2] / 2,
+    ])
+}
+
+/// 准星指向的方块顶面，水平方向以它为中心
+fn aim_origin(host: &dyn ClientHost, model: &Model) -> Option<[i32; 3]> {
+    let hit = host.raycast(64.0)?;
+    Some([
+        hit.block_x - model.size[0] / 2,
+        hit.block_y + 1 - model.first as i32,
+        hit.block_z - model.size[2] / 2,
+    ])
+}
+
+/// 当前落点；还没设定时用身前落点兜底并记下来
+fn current_origin(host: &dyn ClientHost, model: &Model) -> Option<[i32; 3]> {
+    if let Some(origin) = *lock(&ORIGIN) {
+        return Some(origin);
+    }
+    let origin = front_origin(host, model)?;
+    *lock(&ORIGIN) = Some(origin);
+    Some(origin)
+}
+
+/// 灵魂出窍状态下的每 tick 更新：虚影跟着玩家（灵魂）的位置平移/升降。
+fn spirit_tick(host: &dyn ClientHost) {
+    let Some(offset) = lock(&SPIRIT).as_ref().map(|s| s.offset) else {
+        return;
+    };
+    if lock(&MODEL).is_none() {
+        *lock(&SPIRIT) = None;
+        return;
+    }
+    let Some(pos) = host.local_player().and_then(|p| p.entity().position(host)) else {
+        return;
+    };
+    let block = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
+    let next = [block[0] + offset[0], block[1] + offset[1], block[2] + offset[2]];
+    if *lock(&ORIGIN) != Some(next) {
+        *lock(&ORIGIN) = Some(next);
+    }
+}
+
+/// 进入调整位置：记录当前落点相对玩家的偏移，请求服务端把玩家切到旁观（灵魂出窍）。
+fn start_spirit(host: &mut dyn ClientHost) -> bool {
+    let Some(model) = lock(&MODEL).clone() else {
+        set_status("先加载蓝图，再调整位置", true);
+        return false;
+    };
+    let Some(origin) = current_origin(host, &model) else {
+        set_status("取不到玩家位置或落点，无法进入灵魂出窍", true);
+        return false;
+    };
+    let Some(pos) = host.local_player().and_then(|p| p.entity().position(host)) else {
+        set_status("取不到玩家位置，无法进入灵魂出窍", true);
+        return false;
+    };
+    let block = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
+    let offset = [origin[0] - block[0], origin[1] - block[1], origin[2] - block[2]];
+    let req = crate::bridge::Request { action: 20, ..Default::default() };
+    if !crate::bridge::send(host, &req) {
+        set_status("没有连到同版本服务端：灵魂出窍调整位置需要单机/服务器也装本模组", true);
+        return false;
+    }
+    *lock(&SPIRIT) = Some(SpiritState { saved_origin: origin, offset });
+    *lock(&PRESS) = None;
+    set_screen(Screen::Closed);
+    set_status("灵魂出窍调整位置：移动键平移、飞行上/下改高度，右侧点「确认位置」", false);
+    true
+}
+
+/// 确认 / 取消调整：退出灵魂出窍，让服务端恢复原游戏模式并回到身体位置。
+fn finish_spirit(host: &mut dyn ClientHost, confirm: bool) {
+    let Some(spirit) = lock(&SPIRIT).take() else {
+        return;
+    };
+    if !confirm {
+        *lock(&ORIGIN) = Some(spirit.saved_origin);
+    }
+    let req = crate::bridge::Request { action: 21, ..Default::default() };
+    let sent = crate::bridge::send(host, &req);
+    *lock(&LAST_SYNC) = None;
+    sync_preview_tick(host);
+    if sent {
+        set_status(
+            if confirm {
+                "已确认投影位置；还需要调整可打开菜单点「调整位置」"
+            } else {
+                "已取消位置调整，落点已还原"
+            },
+            false,
+        );
+    } else {
+        set_status("已退出灵魂出窍；网络发送失败，如仍是旁观模式请手动切回", true);
+    }
+    *lock(&PRESS) = None;
+}
+
+// ── 世界内预览 ────────────────────────────────────────────────────────
+
+/// 每个虚影模型实例向自身中心内缩 0.8%，让相邻方块之间留出极小的缝隙：
+/// 避免相邻模型共面 / 与真实方块表面共面时产生深度抖动（画面一直闪烁）。
+const GHOST_SHRINK: f32 = 0.992;
+// 纯色回退方块的六面向内缩，避免和模型/真实方块共面闪烁
+const GHOST_QUAD_INSET: f64 = 0.04;
+
+/// 水/岩浆虚影要原版不透明观感：水用原版 water_still 贴图 + 标准水色，岩浆用原版 lava_still。
+fn ghost_tint_for_model(index: u16, normal: u32) -> u32 {
+    match crate::ghost_models::GHOST_MODEL_KEYS.get(index as usize).copied() {
+        Some("water") => 0xFFFFFFFF,
+        Some("lava") => 0xFFFFFFFF,
+        _ => normal,
+    }
+}
+
+fn ghost_instance(at: [f64; 3], tint: u32) -> ModelInstance {
+    let s = GHOST_SHRINK;
+    let t = 0.5 * (1.0 - s);
+    ModelInstance::new(
+        at,
+        [s, 0.0, 0.0, t, 0.0, s, 0.0, t, 0.0, 0.0, s, t],
+        tint,
+        LightCoords::FULL_BRIGHT,
+        Overlay::NONE,
+    )
+}
+
+pub fn submit(host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) {
+    let ui = lock(&UI).clone().unwrap_or_default();
+    // 保存建筑界面：在世界里画出精确 XYZ 选区边框（即使当前没加载投影也显示）
+    if ui.screen == Screen::Save {
+        let mn = ui.save_min;
+        let mx = ui.save_max;
+        if mn[0] <= mx[0] && mn[1] <= mx[1] && mn[2] <= mx[2] {
+            let (x0, y0, z0) = (mn[0] as f64, mn[1] as f64, mn[2] as f64);
+            let (x1, y1, z1) = (mx[0] as f64 + 1.0, mx[1] as f64 + 1.0, mx[2] as f64 + 1.0);
+            let col = 0xFFFFD23C;
+            let mut lines: Vec<WorldLine> = Vec::new();
+            for (a, b) in [
+                ([x0, y0, z0], [x1, y0, z0]),
+                ([x1, y0, z0], [x1, y0, z1]),
+                ([x1, y0, z1], [x0, y0, z1]),
+                ([x0, y0, z1], [x0, y0, z0]),
+                ([x0, y1, z0], [x1, y1, z0]),
+                ([x1, y1, z0], [x1, y1, z1]),
+                ([x1, y1, z1], [x0, y1, z1]),
+                ([x0, y1, z1], [x0, y1, z0]),
+                ([x0, y0, z0], [x0, y1, z0]),
+                ([x1, y0, z0], [x1, y1, z0]),
+                ([x1, y0, z1], [x1, y1, z1]),
+                ([x0, y0, z1], [x0, y1, z1]),
+            ] {
+                lines.push(WorldLine::new(a, b, col, 2.0, WorldDepth::ThroughWalls));
+            }
+            // 底面中线用青色，便于分辨上下
+            let mid = 0xFF50C8FF;
+            for (a, b) in [
+                ([x0, y0, z0], [x1, y0, z0]),
+                ([x1, y0, z0], [x1, y0, z1]),
+                ([x1, y0, z1], [x0, y0, z1]),
+                ([x0, y0, z1], [x0, y0, z0]),
+            ] {
+                lines.push(WorldLine::new(a, b, mid, 1.5, WorldDepth::ThroughWalls));
+            }
+            // 已确认的点各画一个小框，移动位置后回来还能认出选的是哪几个方块
+            let marks = [(ui.save_p1, 0xFFFFD23C), (ui.save_p2, 0xFF50C8FF), (ui.save_p3, 0xFF6BE58C)];
+            for (idx, (point, col)) in marks.iter().enumerate() {
+                let Some(p) = point else { continue };
+                let (px, py, pz) = (p[0] as f64, p[1] as f64, p[2] as f64);
+                let (qx, qy, qz) = (px + 1.0, py + 1.0, pz + 1.0);
+                let w = 2.5 - idx as f32 * 0.4;
+                for (a, b) in [
+                    ([px, py, pz], [qx, py, pz]),
+                    ([qx, py, pz], [qx, py, qz]),
+                    ([qx, py, qz], [px, py, qz]),
+                    ([px, py, qz], [px, py, pz]),
+                    ([px, qy, pz], [qx, qy, pz]),
+                    ([qx, qy, pz], [qx, qy, qz]),
+                    ([qx, qy, qz], [px, qy, qz]),
+                    ([px, qy, qz], [px, qy, pz]),
+                    ([px, py, pz], [px, qy, pz]),
+                    ([qx, py, pz], [qx, qy, pz]),
+                    ([qx, py, qz], [qx, qy, qz]),
+                    ([px, py, qz], [px, qy, qz]),
+                ] {
+                    lines.push(WorldLine::new(a, b, *col, w, WorldDepth::ThroughWalls));
+                }
+            }
+            let _ = event.draw.lines(&lines);
+        }
+    }
+    let model = lock(&MODEL).clone();
+    let Some(model) = model else {
+        return;
+    };
+    if !ui.preview || model.total == 0 {
+        return;
+    }
+    let Some(origin) = current_origin(host, &model) else {
+        return;
+    };
+
+    let mut quads: Vec<WorldQuad> = Vec::new();
+    // 关键：必须用稳定有序的分组，不能用 HashMap。
+    // 半透明虚影不写深度，HashMap 每帧随机种子导致组的绘制顺序每帧都变，
+    // 重叠的半透明面就会一会儿在前一会儿在后，看起来就是整栋建筑持续闪烁。
+    let mut groups: std::collections::BTreeMap<u16, Vec<ModelInstance>> = std::collections::BTreeMap::new();
+    let ghost_refs = lock(&GHOST_REFS).clone();
+    let depth = WorldDepth::Tested;
+    let alpha = match ui.alpha_slot {
+        0 => 0x73u32,
+        2 => 0xD1u32,
+        _ => 0xA6u32,
+    };
+    // 略压一点白，让浅色贴图在半透明时也能看清纹理
+    let tint = (alpha << 24) | 0x00E8E8E8;
+    let camera = event.view.camera;
+    let layer = ui.layer.min(model.layers.len().saturating_sub(1));
+    let base_y = origin[1] as f64;
+    let placed_guard = lock(&PLACED);
+    let placed_same = placed_guard.0.as_ref() == Some(&placed_key(&model, origin));
+    let hidden = |lx: u16, ly: u16, lz: u16| -> bool {
+        placed_same && placed_guard.1.contains(&(lx, ly, lz))
+    };
+
+    let has_model = |block: u16| -> bool {
+        model
+            .palette_models
+            .get(block as usize)
+            .copied()
+            .flatten()
+            .and_then(|index| ghost_refs.get(index as usize).copied().flatten())
+            .is_some()
+    };
+
+    if ui.whole {
+        // 1) 有原版贴图的方块：按预先分好的组直接画半透明模型实例
+        //    （组顺序固定，不再每帧遍历全表+建 BTreeMap，手机上明显省 CPU）
+        for (index, cells) in &model.preview_groups {
+            let Some(model_ref) = ghost_refs.get(*index as usize).copied().flatten() else {
+                continue;
+            };
+            let mut instances: Vec<ModelInstance> = Vec::with_capacity(cells.len());
+            for &(x, y, z) in cells {
+                if hidden(x, y, z) {
+                    continue;
+                }
+                let at = [
+                    origin[0] as f64 + f64::from(x),
+                    origin[1] as f64 + f64::from(y),
+                    origin[2] as f64 + f64::from(z),
+                ];
+                instances.push(ghost_instance(at, ghost_tint_for_model(*index, tint)));
+            }
+            if !instances.is_empty() {
+                let _ = event.draw.draw_model_instances(model_ref, &instances);
+            }
+        }
+
+        // 2) 没打包贴图的方块：继续用合并柱子近似成彩色半透明方块
+        let boxes = &model.boxes;
+        if !boxes.is_empty() {
+            let max_boxes = (MAX_QUADS / 3).max(1);
+            let step = boxes.len().div_ceil(max_boxes).max(1);
+            for (index, ghost) in boxes.iter().enumerate() {
+                if index % step != 0 || has_model(ghost.block) {
+                    continue;
+                }
+                if quads.len() + 3 > MAX_QUADS {
+                    break;
+                }
+                let rgb = model
+                    .colors
+                    .get(ghost.block as usize)
+                    .copied()
+                    .unwrap_or(0x80D8FF);
+                // 只画还没放好的格子；整根柱子都放好时完全不画
+                let mut any = false;
+                for dx in 0..ghost.len {
+                    for ly in ghost.y0..ghost.y1 {
+                        if !hidden(ghost.x + dx, ly, ghost.z) && quads.len() + 3 <= MAX_QUADS {
+                            any = true;
+                            let cell = GhostBox { x: ghost.x + dx, z: ghost.z, len: 1, y0: ly, y1: ly + 1, block: ghost.block };
+                            push_box(&mut quads, &cell, origin, camera, rgb, alpha, depth);
+                        }
+                    }
+                }
+                let _ = any;
+            }
+        }
+    } else if let Some(runs) = model.layers.get(layer) {
+        let mut textured = 0usize;
+        for run in runs {
+            let index = model
+                .palette_models
+                .get(run.block as usize)
+                .copied()
+                .flatten();
+            let textured_ok = index
+                .and_then(|index| ghost_refs.get(index as usize).copied().flatten())
+                .is_some();
+            if textured_ok {
+                let index = index.unwrap_or(0);
+                let bucket = groups.entry(index).or_default();
+                for dx in 0..run.len {
+                    if textured >= TEXTURED_CAP {
+                        break;
+                    }
+                    if hidden(run.x + dx, layer as u16, run.z) { continue; }
+                    let at = [
+                        origin[0] as f64 + f64::from(run.x + dx),
+                        base_y + layer as f64,
+                        origin[2] as f64 + f64::from(run.z),
+                    ];
+                    bucket.push(ghost_instance(at, ghost_tint_for_model(index, tint)));
+                    textured += 1;
+                }
+            } else {
+                if quads.len() + 5 > MAX_QUADS {
+                    break;
+                }
+                let rgb = model
+                    .colors
+                    .get(run.block as usize)
+                    .copied()
+                    .unwrap_or(0x80D8FF);
+                // 逐段只画还没放好的格
+                let mut seg_start: Option<u16> = None;
+                for dx in 0..=run.len {
+                    let visible = dx < run.len && !hidden(run.x + dx, layer as u16, run.z);
+                    match (visible, seg_start) {
+                        (true, None) => seg_start = Some(dx),
+                        (false, Some(start)) => {
+                            push_run(
+                                &mut quads,
+                                &Run { x: run.x + start, z: run.z, len: dx - start, block: run.block },
+                                origin,
+                                base_y + layer as f64 + 1.0,
+                                rgb,
+                                alpha,
+                                depth,
+                            );
+                            seg_start = None;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // 先画带原版贴图的半透明方块实例
+    for (index, instances) in groups {
+        if let Some(model_ref) = ghost_refs
+            .get(index as usize)
+            .copied()
+            .flatten()
+        {
+            let _ = event.draw.draw_model_instances(model_ref, &instances);
+        }
+    }
+    // 校验结果高亮：缺=红、错=橙、多=蓝，透视绘制的小方块（最多 300 个，避免超预算）
+    if let Some(v) = lock(&VERIFY).as_ref() {
+        for &(lx, ly, lz, kind) in v.cells.iter().take(300) {
+            if lx < 0 || ly < 0 || lz < 0 { continue; }
+            let rgb = match kind { 0 => 0xFF4040, 1 => 0xFFA000, _ => 0x40A0FF };
+            let b = GhostBox {
+                x: lx as u16,
+                z: lz as u16,
+                len: 1,
+                y0: ly as u16,
+                y1: ly as u16 + 1,
+                block: 0,
+            };
+            push_box(&mut quads, &b, origin, camera, rgb, 0xB0, WorldDepth::ThroughWalls);
+        }
+    }
+
+    if !quads.is_empty() {
+        let _ = event.draw.quads(&quads);
+    }
+
+    // 整栋包围盒 + 当前层外框，方便判断落点对不对
+    let mut lines: Vec<WorldLine> = Vec::new();
+    let (x0, z0) = (origin[0] as f64, origin[2] as f64);
+    let (x1, z1) = (x0 + model.size[0] as f64, z0 + model.size[2] as f64);
+    let y_bottom = base_y + model.first as f64;
+    let y_top = base_y + model.last as f64 + 1.0;
+    let far_box = 0x6050C8FF;
+    for (a, b) in [
+        ([x0, y_bottom, z0], [x1, y_bottom, z0]),
+        ([x1, y_bottom, z0], [x1, y_bottom, z1]),
+        ([x1, y_bottom, z1], [x0, y_bottom, z1]),
+        ([x0, y_bottom, z1], [x0, y_bottom, z0]),
+        ([x0, y_top, z0], [x1, y_top, z0]),
+        ([x1, y_top, z0], [x1, y_top, z1]),
+        ([x1, y_top, z1], [x0, y_top, z1]),
+        ([x0, y_top, z1], [x0, y_top, z0]),
+        ([x0, y_bottom, z0], [x0, y_top, z0]),
+        ([x1, y_bottom, z0], [x1, y_top, z0]),
+        ([x1, y_bottom, z1], [x1, y_top, z1]),
+        ([x0, y_bottom, z1], [x0, y_top, z1]),
+    ] {
+        lines.push(WorldLine::new(a, b, far_box, 1.0, depth));
+    }
+    let layer_y = base_y + layer as f64;
+    let here = 0xC0FFFFFF;
+    for (a, b) in [
+        ([x0, layer_y, z0], [x1, layer_y, z0]),
+        ([x1, layer_y, z0], [x1, layer_y, z1]),
+        ([x1, layer_y, z1], [x0, layer_y, z1]),
+        ([x0, layer_y, z1], [x0, layer_y, z0]),
+    ] {
+        lines.push(WorldLine::new(a, b, here, 1.5, depth));
+    }
+    // 准星指着的虚影格：亮黄色描边，方便对照放置
+    if let Some(([ax, ay, az], _)) = *lock(&AIM_GHOST) {
+        let (hx0, hy0, hz0) = (ax as f64, ay as f64, az as f64);
+        let (hx1, hy1, hz1) = (hx0 + 1.0, hy0 + 1.0, hz0 + 1.0);
+        let hi = 0xFFFFD23C;
+        for (a, b) in [
+            ([hx0, hy0, hz0], [hx1, hy0, hz0]),
+            ([hx1, hy0, hz0], [hx1, hy0, hz1]),
+            ([hx1, hy0, hz1], [hx0, hy0, hz1]),
+            ([hx0, hy0, hz1], [hx0, hy0, hz0]),
+            ([hx0, hy1, hz0], [hx1, hy1, hz0]),
+            ([hx1, hy1, hz0], [hx1, hy1, hz1]),
+            ([hx1, hy1, hz1], [hx0, hy1, hz1]),
+            ([hx0, hy1, hz1], [hx0, hy1, hz0]),
+            ([hx0, hy0, hz0], [hx0, hy1, hz0]),
+            ([hx1, hy0, hz0], [hx1, hy1, hz0]),
+            ([hx1, hy0, hz1], [hx1, hy1, hz1]),
+            ([hx0, hy0, hz1], [hx0, hy1, hz1]),
+        ] {
+            lines.push(WorldLine::new(a, b, hi, 2.5, WorldDepth::ThroughWalls));
+        }
+    }
+    let _ = event.draw.lines(&lines);
+}
+
+fn push_box(
+    out: &mut Vec<WorldQuad>,
+    b: &GhostBox,
+    origin: [i32; 3],
+    cam: [f64; 3],
+    rgb: u32,
+    alpha: u32,
+    depth: WorldDepth,
+) {
+    if out.len() + 3 > MAX_QUADS {
+        return;
+    }
+    let inset = GHOST_QUAD_INSET;
+    let x0 = origin[0] as f64 + f64::from(b.x) + inset;
+    let x1 = origin[0] as f64 + f64::from(b.x + b.len) - inset;
+    let z0 = origin[2] as f64 + f64::from(b.z) + inset;
+    let z1 = origin[2] as f64 + f64::from(b.z) + 1.0 - inset;
+    let y0 = origin[1] as f64 + f64::from(b.y0) + inset;
+    let y1 = origin[1] as f64 + f64::from(b.y1) - inset;
+    let color = (alpha << 24) | (rgb & 0x00FF_FFFF);
+
+    // 水平面：相机在上方画顶面，下方画底面
+    let hy = if cam[1] >= (y0 + y1) * 0.5 { y1 } else { y0 };
+    out.push(WorldQuad::new(
+        [
+            [x0, hy, z0],
+            [x0, hy, z1],
+            [x1, hy, z1],
+            [x1, hy, z0],
+        ],
+        color,
+        depth,
+    ));
+
+    // 朝向相机的 X 侧面
+    if cam[0] < x0 {
+        out.push(WorldQuad::new(
+            [
+                [x0, y0, z1],
+                [x0, y0, z0],
+                [x0, y1, z0],
+                [x0, y1, z1],
+            ],
+            color,
+            depth,
+        ));
+    } else if cam[0] > x1 {
+        out.push(WorldQuad::new(
+            [
+                [x1, y0, z1],
+                [x1, y0, z0],
+                [x1, y1, z0],
+                [x1, y1, z1],
+            ],
+            color,
+            depth,
+        ));
+    }
+
+    // 朝向相机的 Z 侧面
+    if cam[2] < z0 {
+        out.push(WorldQuad::new(
+            [
+                [x0, y0, z0],
+                [x1, y0, z0],
+                [x1, y1, z0],
+                [x0, y1, z0],
+            ],
+            color,
+            depth,
+        ));
+    } else if cam[2] > z1 {
+        out.push(WorldQuad::new(
+            [
+                [x0, y0, z1],
+                [x1, y0, z1],
+                [x1, y1, z1],
+                [x0, y1, z1],
+            ],
+            color,
+            depth,
+        ));
+    }
+}
+
+/// 单层预览：每个压缩段画成有颜色的半透明长方体
+fn push_run(
+    out: &mut Vec<WorldQuad>,
+    run: &Run,
+    origin: [i32; 3],
+    y_top: f64,
+    rgb: u32,
+    alpha: u32,
+    depth: WorldDepth,
+) {
+    if out.len() + 5 > MAX_QUADS {
+        return;
+    }
+    let color = (alpha << 24) | (rgb & 0x00FF_FFFF);
+    let inset = GHOST_QUAD_INSET;
+    let y_bottom = y_top - 1.0 + inset;
+    let y_top = y_top - inset;
+    let x0 = origin[0] as f64 + f64::from(run.x) + inset;
+    let z0 = origin[2] as f64 + f64::from(run.z) + inset;
+    let x1 = origin[0] as f64 + f64::from(run.x + run.len) - inset;
+    let z1 = origin[2] as f64 + f64::from(run.z) + 1.0 - inset;
+    out.push(WorldQuad::new(
+        [
+            [x0, y_top, z0],
+            [x0, y_top, z1],
+            [x1, y_top, z1],
+            [x1, y_top, z0],
+        ],
+        color,
+        depth,
+    ));
+    out.push(WorldQuad::new(
+        [
+            [x0, y_bottom, z0],
+            [x1, y_bottom, z0],
+            [x1, y_top, z0],
+            [x0, y_top, z0],
+        ],
+        color,
+        depth,
+    ));
+    out.push(WorldQuad::new(
+        [
+            [x0, y_bottom, z1],
+            [x1, y_bottom, z1],
+            [x1, y_top, z1],
+            [x0, y_top, z1],
+        ],
+        color,
+        depth,
+    ));
+    out.push(WorldQuad::new(
+        [
+            [x0, y_bottom, z1],
+            [x0, y_bottom, z0],
+            [x0, y_top, z0],
+            [x0, y_top, z1],
+        ],
+        color,
+        depth,
+    ));
+    out.push(WorldQuad::new(
+        [
+            [x1, y_bottom, z1],
+            [x1, y_bottom, z0],
+            [x1, y_top, z0],
+            [x1, y_top, z1],
+        ],
+        color,
+        depth,
+    ));
+}
+
+// ── 屏幕面板 ──────────────────────────────────────────────────────────
+
+pub fn register_layer(event: &mut RegisterGuiLayersEvent<'_>) {
+    event.layers.push(GuiLayer {
+        id: LAYER_ID.to_string(),
+        placement: GuiLayerPlacement::AboveAll,
+    });
+}
+
+/// 投影菜单/按钮改在 gui_render_post 里画：F1 隐藏原版 HUD 和屏幕触屏按键时，
+/// 蓝图菜单仍然保留（在菜单里按 F1 就能只把碍事的屏幕按键藏起来）。
+pub fn gui_render_post(host: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) {
+    let ui = lock(&UI).clone().unwrap_or_default();
+    // 视图缓存与准星虚影每 tick 都要刷新，不能因为 F1 隐藏 HUD 或打开背包就停止更新，
+    // 否则自动放置会拿着过期的视线乱放。
+    update_view_cache(host);
+    refresh_aim_tick(host, &ui);
+    if ui.screen == Screen::Closed {
+        // 游戏进行中按 F1：只收起左上角「投影」按钮和识别条的绘制，不影响自动放置瞄准
+        if event.gui_hidden {
+            *lock(&RECT) = [0.0; 4];
+            *lock(&HITS) = Vec::new();
+            return;
+        }
+        // 打开了原版界面（背包/聊天等）时不把悬浮按钮盖在上面
+        if host.observed_screen_id().is_some() {
+            *lock(&RECT) = [0.0; 4];
+            *lock(&HITS) = Vec::new();
+            return;
+        }
+    }
+    draw(host, event.batch);
+}
+
+/// 缓存本帧相机位置与朝向（客户端 tick 里取不到相机，只能在渲染回调里取）
+fn update_view_cache(host: &dyn ClientHost) {
+    if let Some(cam) = host.camera() {
+        *lock(&LAST_VIEW) = Some((cam.position, cam.yaw, cam.pitch));
+    }
+}
+
+/// 每客户端 tick 只重算一次准星指向的虚影（高亮/识别条用）
+fn refresh_aim_tick(host: &dyn ClientHost, ui: &Ui) {
+    let tick_now = TICK_NO.load(Ordering::Relaxed);
+    if *lock(&AIM_TICK) == tick_now {
+        return;
+    }
+    *lock(&AIM_TICK) = tick_now;
+    let aim_now = lock(&MODEL).clone().and_then(|model| {
+        if !ui.preview {
+            return None;
+        }
+        let origin = current_origin(host, &model)?;
+        aim_ghost(host, &model, origin, ui)
+    });
+    *lock(&AIM_GHOST) = aim_now;
+}
+
+/// 某格是否有虚影方块（忽略空气）
+fn ghost_block_at(model: &Model, lx: u16, ly: u16, lz: u16) -> Option<u16> {
+    let list = model.box_cols.get(&(lx, lz))?;
+    for b in list {
+        if ly >= b.y0 && ly < b.y1 {
+            return Some(b.block);
+        }
+    }
+    None
+}
+
+/// 从相机沿视线走格子（体素 DDA），返回准星第一个碰到的虚影方块
+fn aim_ghost(
+    host: &dyn ClientHost,
+    model: &Model,
+    origin: [i32; 3],
+    ui: &Ui,
+) -> Option<([i32; 3], u16)> {
+    if !ui.preview || model.total == 0 {
+        return None;
+    }
+    let camera = host.camera()?;
+    let yaw = f64::from(camera.yaw).to_radians();
+    let pitch = f64::from(camera.pitch).to_radians();
+    let (sin_yaw, cos_yaw) = yaw.sin_cos();
+    let (sin_pitch, cos_pitch) = pitch.sin_cos();
+    let dir = [
+        -sin_yaw * cos_pitch,
+        -sin_pitch,
+        cos_yaw * cos_pitch,
+    ];
+    if dir.iter().all(|v| v.abs() < 1e-6) {
+        return None;
+    }
+    let pos = camera.position;
+    let mut bx = pos[0].floor() as i32;
+    let mut by = pos[1].floor() as i32;
+    let mut bz = pos[2].floor() as i32;
+    let step = |d: f64| -> i32 {
+        if d > 0.0 {
+            1
+        } else if d < 0.0 {
+            -1
+        } else {
+            0
+        }
+    };
+    let (sx, sy, sz) = (step(dir[0]), step(dir[1]), step(dir[2]));
+    let delta = |d: f64| -> f64 {
+        if d.abs() < 1e-9 {
+            f64::INFINITY
+        } else {
+            (1.0 / d).abs()
+        }
+    };
+    let (tdx, tdy, tdz) = (delta(dir[0]), delta(dir[1]), delta(dir[2]));
+    let first = |p: f64, cell: i32, d: f64, s: i32| -> f64 {
+        if d.abs() < 1e-9 {
+            f64::INFINITY
+        } else if s > 0 {
+            ((cell + 1) as f64 - p) / d
+        } else {
+            (p - cell as f64) / -d
+        }
+    };
+    let mut tmx = first(pos[0], bx, dir[0], sx);
+    let mut tmy = first(pos[1], by, dir[1], sy);
+    let mut tmz = first(pos[2], bz, dir[2], sz);
+    let max_dist = 128.0f64;
+    let mut t = 0.0f64;
+    for _ in 0..512 {
+        if t > max_dist {
+            break;
+        }
+        let lx = bx - origin[0];
+        let ly = by - origin[1];
+        let lz = bz - origin[2];
+        if lx >= 0
+            && lz >= 0
+            && (lx as usize) < model.size[0] as usize
+            && (lz as usize) < model.size[2] as usize
+            && ly >= 0
+            && (ly as usize) < model.layers.len()
+            && (ui.whole || ly as usize == ui.layer.min(model.layers.len().saturating_sub(1)))
+            && let Some(block) = ghost_block_at(model, lx as u16, ly as u16, lz as u16)
+        {
+            if !ghost_is_placed(model, origin, lx as u16, ly as u16, lz as u16) {
+                return Some(([bx, by, bz], block));
+            }
+        }
+        if tmx <= tmy && tmx <= tmz {
+            t = tmx;
+            tmx += tdx;
+            bx += sx;
+        } else if tmy <= tmz {
+            t = tmy;
+            tmy += tdy;
+            by += sy;
+        } else {
+            t = tmz;
+            tmz += tdz;
+            bz += sz;
+        }
+        // 已经走到模型包围盒外且继续远离时提前结束
+        let past = bx < origin[0] && sx <= 0
+            || bz < origin[2] && sz <= 0
+            || by < origin[1] && sy <= 0;
+        let beyond = bx >= origin[0] + model.size[0] as i32 && sx >= 0
+            || bz >= origin[2] + model.size[2] as i32 && sz >= 0
+            || by >= origin[1] + model.layers.len() as i32 && sy >= 0;
+        if past || beyond {
+            break;
+        }
+    }
+    None
+}
+
+/// 常见方块状态属性的中文短写
+fn prop_value_cn(key: &str, value: &str) -> String {
+    match (key, value) {
+        ("facing", "north") => "北".to_string(),
+        ("facing", "south") => "南".to_string(),
+        ("facing", "east") => "东".to_string(),
+        ("facing", "west") => "西".to_string(),
+        ("facing", "up") => "上".to_string(),
+        ("facing", "down") => "下".to_string(),
+        ("half", "top") | ("type", "top") => "上半".to_string(),
+        ("half", "bottom") | ("type", "bottom") => "下半".to_string(),
+        ("type", "double") => "双层".to_string(),
+        ("open", "true") => "打开".to_string(),
+        ("open", "false") => "关闭".to_string(),
+        _ => value.to_string(),
+    }
+}
+
+/// 虚影方块的名称 / ID / 状态属性
+fn ghost_text(host: &dyn ClientHost, model: &Model, block: u16) -> (String, String, String) {
+    let state = model.palette.get(block as usize).map(String::as_str).unwrap_or("");
+    let base = state.split('[').next().unwrap_or(state).trim();
+    let key = crate::hud::resolve_key_pub(host, base);
+    let mut name = crate::hud::local_name_pub(host, key, base, base.trim_start_matches("minecraft:"));
+    if crate::is_fluid_state(base) {
+        name = format!("{name}（水源）");
+    }
+    let props = state
+        .split_once('[')
+        .map(|(_, rest)| rest.trim_end_matches(']').trim().to_string())
+        .unwrap_or_default();
+    let prop_text = if props.is_empty() {
+        String::new()
+    } else {
+        let shown: Vec<String> = props
+            .split(',')
+            .take(4)
+            .map(|pair| {
+                if let Some((k, v)) = pair.trim().split_once('=') {
+                    let key = k.trim();
+                    format!("{}={}", key, prop_value_cn(key, v.trim()))
+                } else {
+                    pair.trim().to_string()
+                }
+            })
+            .collect();
+        shown.join(" · ")
+    };
+    (name, base.to_string(), prop_text)
+}
+
+/// 左下角识别条：只显示虚影方块的图标和中文名
+fn draw_ghost_strip(
+    host: &dyn ClientHost,
+    draw: &mut dyn DrawContext,
+    model: &Model,
+    block: u16,
+    _width: f32,
+    height: f32,
+    _auto_place: bool,
+) {
+    let (name, base, _) = ghost_text(host, model, block);
+    let key = crate::hud::resolve_key_pub(host, &base);
+    let icon_w = if key.is_some() { 14.0 } else { 0.0 };
+    let text_w = draw.text_width(&name);
+    const MARGIN: f32 = 5.0;
+    let w = text_w + icon_w + MARGIN * 2.0;
+    let h = 16.0;
+    let x = 8.0;
+    let y = (height - 38.0).max(8.0);
+    draw.fill([x, y, w, h], 0xB0100010);
+    draw.fill([x, y, w, 1.0], 0x885000FF);
+    draw.fill([x, y + h - 1.0, w, 1.0], 0x885000FF);
+    if let Some(key) = key {
+        let _ = draw.item(key, [x + MARGIN, y + 2.0], 12.0);
+    }
+    let shown = cut(draw, &name, (w - icon_w - MARGIN * 2.0).max(16.0));
+    draw.text(&shown, [x + MARGIN + icon_w, y + 4.0], 0xFFFFFFFF, true);
+}
+
+/// 绘制入口：关闭时左上角一个「投影」按钮；打开后是仿 Litematica 的全屏主菜单
+fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext) {
+    let [width, height] = draw.size();
+    *lock(&SCREEN) = [width, height];
+    let mut hits: Vec<(Target, [f32; 4])> = Vec::new();
+    if host.local_player().is_none() {
+        *lock(&RECT) = [0.0; 4];
+        *lock(&HITS) = hits;
+        return;
+    }
+    let ui = lock(&UI).clone().unwrap_or_default();
+
+    if ui.screen == Screen::Closed {
+        if lock(&SPIRIT).is_some() {
+            let rect = draw_spirit_overlay(draw, width, height, &mut hits);
+            *lock(&RECT) = rect;
+            *lock(&HITS) = hits;
+            return;
+        }
+        let rect = [MARGIN, MARGIN, TAB_W, TAB_H];
+        let mut hits = vec![(Target::Tab, rect)];
+        let _ = draw.widget_button(rect, &Text::literal("投影"), true, hover(rect));
+        // 保存选点进行中：在旁边挂一个「记②/记③」快选按钮，对准后一下点完，不用开菜单
+        let next = if !ui.save_flow {
+            0
+        } else if ui.save_p1.is_none() {
+            1
+        } else if ui.save_p2.is_none() {
+            2
+        } else if ui.save_p3.is_none() {
+            3
+        } else {
+            0
+        };
+        let mut area = rect;
+        if (2..=3).contains(&next) {
+            let mark = [MARGIN + TAB_W + 4.0, MARGIN, TAB_W, TAB_H];
+            let label = if next == 2 { "记②" } else { "记③" };
+            let _ = draw.widget_button(mark, &Text::literal(label), true, hover(mark));
+            hits.push((Target::SavePoint(next), mark));
+            area = [MARGIN, MARGIN, TAB_W * 2.0 + 4.0, TAB_H];
+        }
+        *lock(&RECT) = area;
+        *lock(&HITS) = hits;
+        // 准星指向虚影方块时显示方块信息卡，并在世界渲染里高亮该格
+        if let Some(model) = lock(&MODEL).clone()
+            && ui.preview
+            && let Some((pos, block)) = *lock(&AIM_GHOST)
+        {
+            let _ = pos;
+            draw_ghost_strip(host, draw, &model, block, width, height, ui.auto_place);
+        }
+        return;
+    }
+    *lock(&RECT) = [0.0, 0.0, width, height];
+    // 打开投影菜单后加一层半透明黑色背景；保存建筑时需要看清世界里的选区边框，用更淡的遮罩
+    draw.fill(
+        [0.0, 0.0, width, height],
+        match ui.screen {
+            Screen::Save => 0x70000000,
+            Screen::Placement => 0x28000000,
+            _ => 0xB4000000,
+        },
+    );
+
+    match ui.screen {
+        Screen::Main => draw_main(host, draw, width, height, &ui, &mut hits),
+        Screen::Files => draw_files(draw, width, height, &ui, &mut hits),
+        Screen::Config => draw_config(draw, width, height, &ui, &mut hits),
+        Screen::Manager => draw_manager(draw, width, height, &ui, &mut hits),
+        Screen::Tasks => draw_notice(
+            draw,
+            width,
+            height,
+            "任务管理器",
+            &[
+                "当前为「手动搭建」模式：不会自动放置方块。",
+                "选好投影后，照着世界里的彩色虚影自己搭即可。",
+                "需要挪位置时，打开「原理图放置列表」微调落点。",
+            ],
+            &mut hits,
+        ),
+        Screen::Region => draw_notice(
+            draw,
+            width,
+            height,
+            "区域编辑器",
+            &[
+                "手动搭建模式不需要区域选区。",
+                "投影虚影只是客户端预览，不会改动世界。",
+                "请直接按虚影位置放置方块；落点可在「原理图放置列表」里调整。",
+            ],
+            &mut hits,
+        ),
+        Screen::Browser => draw_notice(
+            draw,
+            width,
+            height,
+            "选区浏览器",
+            &[
+                "手动搭建模式不保存选区。",
+                "如需整体移动投影，请到「原理图放置列表」用身前/居中/准星和 X/Y/Z 微调。",
+            ],
+            &mut hits,
+        ),
+        Screen::Placement => draw_placement(draw, width, height, &ui, &mut hits),
+        Screen::Materials => draw_materials(host, draw, width, height, &ui, &mut hits),
+        Screen::Layer => draw_layer(host, draw, width, height, &ui, &mut hits),
+        Screen::Auto => draw_auto(draw, width, height, &ui, &mut hits),
+        Screen::Save => draw_save(host, draw, width, height, &ui, &mut hits),
+        Screen::Replace => draw_replace(host, draw, width, height, &ui, &mut hits),
+        Screen::Closed => {}
+    }
+    *lock(&HITS) = hits;
+}
+
+/// 灵魂出窍调整时顶部的小面板：实时落点 + 确认 / 取消（不遮挡世界移动）
+fn draw_spirit_overlay(draw: &mut dyn DrawContext, width: f32, height: f32, hits: &mut Vec<(Target, [f32; 4])>) -> [f32; 4] {
+    let panel_w = (width * 0.68).clamp(340.0, 620.0).min(width - 12.0);
+    let x = ((width - panel_w) * 0.5).max(6.0);
+    let y = 8.0_f32.min((height - 42.0).max(0.0));
+    let h = 38.0;
+    draw.fill([x, y, panel_w, h], 0xC0100014);
+    draw.fill([x, y, panel_w, 1.0], 0xFF7FD4FF);
+    draw.fill([x, y + h - 1.0, panel_w, 1.0], 0xFF7FD4FF);
+    draw.text("灵魂出窍调整位置", [x + 8.0, y + 3.0], 0xFFFFFFFF, true);
+    let pos = match *lock(&ORIGIN) {
+        Some(o) => format!("落点 X {} Y {} Z {} · 移动键平移 · 飞行上/下改高度", o[0], o[1], o[2]),
+        None => "移动键平移 · 飞行上/下改高度".to_string(),
+    };
+    let fitted = cut(draw, &pos, (panel_w - 196.0).max(80.0));
+    draw.text(&fitted, [x + 8.0, y + 20.0], 0xFF7FD4FF, true);
+    let ok = [x + panel_w - 178.0, y + 8.0, 106.0, 22.0];
+    let cancel = [x + panel_w - 66.0, y + 8.0, 58.0, 22.0];
+    let _ = draw.widget_button(ok, &Text::literal("确认位置"), true, hover(ok));
+    let _ = draw.widget_button(cancel, &Text::literal("取消"), true, hover(cancel));
+    hits.push((Target::SpiritConfirm, ok));
+    hits.push((Target::SpiritCancel, cancel));
+    [x, y, panel_w, h]
+}
+
+fn screen_title(draw: &mut dyn DrawContext, width: f32, title: &str, back_label: &str, hits: &mut Vec<(Target, [f32; 4])>) {
+    draw.text(title, [14.0, 12.0], 0xFFFFFFFF, true);
+    let rect = [width - 108.0, 8.0, 98.0, 22.0];
+    let _ = draw.widget_button(rect, &Text::literal(back_label), true, hover(rect));
+    hits.push((Target::Back, rect));
+}
+
+/// 主菜单：仿原版 Litematica 的双列大按钮排版
+fn draw_main(host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits: &mut Vec<(Target, [f32; 4])>) {
+    let personal = personal_world(host);
+    let margin_x = (width * 0.05).max(16.0);
+    let top = (height * 0.17).max(58.0);
+    let btn_w = (width * 0.34).clamp(170.0, 300.0);
+    let btn_h = (height * 0.062).clamp(24.0, 34.0);
+    let gap = 5.0;
+    let col2 = margin_x + btn_w + (width * 0.055).max(22.0);
+
+    draw.text("投影搭建器 v0.27.43 主菜单", [margin_x, 12.0], 0xFFFFFFFF, true);
+    let close_rect = [width - 128.0, 10.0, 118.0, 26.0];
+    let _ = draw.widget_button(close_rect, &Text::literal("退出菜单"), true, hover(close_rect));
+    hits.push((Target::Close, close_rect));
+
+    let mut y = top;
+    let mut push = |draw: &mut dyn DrawContext, rect: [f32; 4], label: &str, target: Target, hits: &mut Vec<(Target, [f32; 4])>| {
+        let _ = draw.widget_button(rect, &Text::literal(label), true, hover(rect));
+        hits.push((target, rect));
+    };
+
+    // 左列上组：蓝图载入 / 调整位置 / 卸载 / 材料
+    push(draw, [margin_x, y, btn_w, btn_h], "▣ 加载蓝图", Target::Main(MainBtn::Load), hits);
+    y += btn_h + gap;
+    push(draw, [margin_x, y, btn_w, btn_h], "✥ 调整位置（灵魂出窍）", Target::Main(MainBtn::PlaceList), hits);
+    y += btn_h + gap;
+    push(draw, [margin_x, y, btn_w, btn_h], "▣ 卸载蓝图", Target::Main(MainBtn::UnloadBlueprint), hits);
+    y += btn_h + gap;
+    push(draw, [margin_x, y, btn_w, btn_h], "▤ 材料清单（替换/忽略）", Target::Main(MainBtn::Materials), hits);
+
+    // 左列下组：搭建（服务器模式只显示虚影，不显示自动搭建入口）
+    y += gap + btn_h * 0.7;
+    if personal {
+        push(draw, [margin_x, y, btn_w, btn_h], "★ 一键搭建蓝图", Target::Main(MainBtn::QuickBuild), hits);
+        y += btn_h + gap;
+        push(draw, [margin_x, y, btn_w, btn_h], "📦 扫描箱子一键搭建（16格）", Target::ChestBuild, hits);
+        y += btn_h + gap;
+        push(draw, [margin_x, y, btn_w, btn_h], "☰ 分层搭建", Target::Main(MainBtn::Layer), hits);
+        y += btn_h + gap;
+        push(draw, [margin_x, y, btn_w, btn_h], "⚙ 自动放置", Target::Main(MainBtn::Auto), hits);
+    } else {
+        draw.text("当前：服务器模式（仅显示虚影）", [margin_x, y], 0xFFFFFF80, true);
+        y += 16.0;
+        draw.text("自动搭建 / 自动放置已关闭，请照虚影手动搭建", [margin_x, y], 0xFFA8A8A8, true);
+    }
+
+    // 右列（手持自动放置入口已整合进左侧「⚙ 自动放置」页面）
+    let mut ry = top;
+    push(draw, [col2, ry, btn_w, btn_h], "▣ 保存当前建筑", Target::Main(MainBtn::SaveWorld), hits);
+    ry += btn_h + gap + btn_h * 0.4;
+
+    // 右侧蓝图摘要
+    let summary_lines: Vec<String> = match lock(&MODEL).as_ref() {
+        Some(model) => vec![
+            format!("当前蓝图：{}", model.name),
+            format!("尺寸 {}×{}×{} · {} 格", model.size[0], model.size[1], model.size[2], model.total),
+            format!(
+                "{} · 第 {}/{} 层",
+                if ui.whole { "整栋预览" } else { "单层预览" },
+                ui.layer.min(model.layers.len().saturating_sub(1)) + 1,
+                model.layers.len().max(1)
+            ),
+            format!("材料 {} 种 · 落点 {}", model.materials.len(),
+                match *lock(&ORIGIN) { Some(o) => format!("X {} Y {} Z {}", o[0], o[1], o[2]), None => "默认身前".to_string() }),
+            if personal {
+                format!("手持自动放置：{}（在「自动放置」里设置）", if ui.auto_place { "已开启" } else { "已关闭" })
+            } else {
+                "模式：服务器（只显示虚影，自动功能已关闭）".to_string()
+            },
+        ],
+        None => vec!["当前没有加载蓝图".to_string(), "点左侧「加载蓝图」选择 .litematic".to_string()],
+    };
+    for line in summary_lines {
+        let fitted = cut(draw, &line, btn_w + (width * 0.08));
+        draw.text(&fitted, [col2 + 2.0, ry], 0xFFA8A8A8, true);
+        ry += 15.0;
+    }
+
+    // 底部中央黄色提示（仿 Litematica）
+    let status = lock(&STATUS).clone();
+    let (hint, color) = match &status {
+        Some((text, true)) if !text.is_empty() => (text.clone(), 0xFFFF8080),
+        Some((text, false)) if !text.is_empty() => (text.clone(), 0xFFFFFF80),
+        _ => ("创造模式点「一键搭建蓝图」生成整栋；想逐格看过程可先打开「逐格搭建」".to_string(), 0xFFFFFF80),
+    };
+    let fitted = cut(draw, &hint, width * 0.82);
+    let hint_w = draw.text_width(&fitted);
+    draw.text(&fitted, [(width - hint_w) * 0.5, height - 30.0], color, true);
+}
+
+/// 材料清单：图标 + 本地化名称 + 总计/已有/缺失 + 每行 替换 / 忽略 按钮
+/// 蓝图需求缓存：换蓝图才重算，别每帧把几十万段重扫一遍
+static LOCAL_NEED: Mutex<Option<(String, Vec<(String, i32)>)>> = Mutex::new(None);
+
+fn local_need_base(model: &Model) -> Vec<(String, i32)> {
+    let mut cache = lock(&LOCAL_NEED);
+    if let Some((name, list)) = cache.as_ref()
+        && name == &model.name
+    {
+        return list.clone();
+    }
+    let mut need: HashMap<String, i32> = HashMap::new();
+    for layer in &model.layers {
+        for run in layer {
+            let Some(text) = model.palette.get(run.block as usize) else {
+                continue;
+            };
+            let base = text.split('[').next().unwrap_or(text).trim();
+            if base.is_empty() {
+                continue;
+            }
+            *need.entry(base.to_string()).or_insert(0) += i32::from(run.len);
+        }
+    }
+    let list: Vec<(String, i32)> = need.into_iter().collect();
+    *cache = Some((model.name.clone(), list.clone()));
+    list
+}
+
+/// 本机统计的材料需求：Vec<(显示名, 需要数量, 背包已有数量)>
+fn local_materials(host: &dyn ClientHost, model: &Model) -> Vec<(String, i32, i32)> {
+    let mut have_items: HashMap<ItemKey, i32> = HashMap::new();
+    if let Some(player) = host.local_player()
+        && let Some(slots) = player.inventory_slots(host)
+    {
+        for (slot, stack) in slots {
+            if slot > 35 || stack.count() == 0 {
+                continue;
+            }
+            *have_items.entry(stack.item()).or_insert(0) += stack.count() as i32;
+        }
+    }
+    local_need_base(model)
+        .into_iter()
+        .map(|(base, count)| {
+            let key = crate::hud::resolve_key_pub(host, &base);
+            let have = key
+                .and_then(|key| have_items.get(&key).copied())
+                .unwrap_or(0);
+            let label = crate::hud::local_name_pub(host, key, &base, &base);
+            (label, count, have)
+        })
+        .collect()
+}
+
+/// 原版服务器没有服务端面板时，客户端自己算右侧材料清单和搭建进度
+fn refresh_local_panel(host: &dyn ClientHost) {
+    if crate::hud::server_live() {
+        crate::hud::set_local_panel(None);
+        return;
+    }
+    let Some(model) = lock(&MODEL).clone() else {
+        crate::hud::set_local_panel(None);
+        return;
+    };
+    let total = if model.all_blocks.is_empty() {
+        model.total.min(i32::MAX as u64) as i32
+    } else {
+        model.all_blocks.len() as i32
+    };
+    let placed = lock(&PLACED).1.len() as i32;
+    let mut entries: Vec<crate::hud::PanelEntry> = local_materials(host, &model)
+        .into_iter()
+        .map(|(label, need, have)| crate::hud::PanelEntry {
+            item: label.clone(),
+            label,
+            have,
+            need,
+        })
+        .collect();
+    if entries.is_empty() {
+        crate::hud::set_local_panel(None);
+        return;
+    }
+    entries.sort_by(|a, b| {
+        (b.need - b.have)
+            .cmp(&(a.need - a.have))
+            .then(b.need.cmp(&a.need))
+    });
+    entries.truncate(64);
+    let short = entries.iter().filter(|entry| entry.have < entry.need).count();
+    let percent = if total > 0 {
+        (placed as i64 * 100 / total as i64).clamp(0, 100)
+    } else {
+        0
+    };
+    crate::hud::set_local_panel(Some(crate::hud::PanelState {
+        visible: true,
+        title: format!("搭建进度 {percent}% · {}", model.name),
+        subtitle: format!("已搭 {placed}/{total} 格 · 缺 {short} 种材料"),
+        entries,
+        placed: placed.min(i32::MAX),
+        total,
+    }));
+}
+
+fn draw_materials(host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits: &mut Vec<(Target, [f32; 4])>) {
+    screen_title(draw, width, "材料清单", "返回主菜单", hits);
+    let x = (width * 0.05).max(14.0);
+    let col_w = width - x * 2.0;
+    let mut y = 38.0;
+    let model = lock(&MODEL).clone();
+    let Some(model) = model else {
+        text_line(draw, "还没加载蓝图：先返回主菜单点「加载蓝图」", 0xFFA8A8A8, x, col_w, &mut y);
+        *lock(&MAT_RECT) = [0.0; 4];
+        return;
+    };
+    let mat = lock(&MAT_LIST).clone().filter(|m| m.source == model.name);
+    let Some(mat) = mat else {
+        // 原版服务器没装模组：用本机统计（背包已有 + 需求）列出来，一样能看缺多少
+        let rows = local_materials(host, &model);
+        let row_h = 21.0;
+        let avail = height - y - 78.0;
+        let show = ((avail / row_h).floor() as usize).clamp(4, 16);
+        let max_scroll = rows.len().saturating_sub(show);
+        let scroll = (*lock(&MAT_SCROLL)).min(max_scroll);
+        *lock(&MAT_SCROLL) = scroll;
+        *lock(&MAT_VISIBLE_ROWS) = show;
+        *lock(&MAT_RECT) = [x, y, col_w, (show as f32 * row_h).min(avail)];
+        let total_need: i32 = rows.iter().map(|r| r.1).sum();
+        let total_have: i32 = rows.iter().map(|r| r.2).sum();
+        text_line(
+            draw,
+            &format!(
+                "{} · {} 种材料 · 共需 {} · 背包已有 {} · 本机统计（服务器未装模组）",
+                model.name,
+                rows.len(),
+                total_need,
+                total_have
+            ),
+            0xFFA8A8A8,
+            x,
+            col_w,
+            &mut y,
+        );
+        draw.text("物品", [x + 20.0, y], 0xFFD0D0D0, true);
+        draw.text("总计", [x + col_w * 0.55, y], 0xFFD0D0D0, true);
+        draw.text("已有", [x + col_w * 0.68, y], 0xFFD0D0D0, true);
+        draw.text("缺失", [x + col_w * 0.82, y], 0xFFD0D0D0, true);
+        y += 15.0;
+        for (label, need, have) in rows.iter().skip(scroll).take(show) {
+            let miss = (need - have).max(0);
+            let name = cut(draw, label, col_w * 0.5);
+            draw.text(&name, [x + 20.0, y], 0xFFFFFFFF, true);
+            draw.text(&need.to_string(), [x + col_w * 0.55, y], 0xFFFFFFFF, true);
+            draw.text(&have.to_string(), [x + col_w * 0.68, y], 0xFF7FD4FF, true);
+            draw.text(
+                &miss.to_string(),
+                [x + col_w * 0.82, y],
+                if miss > 0 { 0xFFFF6060 } else { 0xFF6BE58C },
+                true,
+            );
+            y += row_h;
+        }
+        let note = format!(
+            "显示 {}-{}/{}（上下滑动查看剩余）· 替换/忽略需要服务端也装本模组",
+            (scroll + 1).min(rows.len()),
+            (scroll + show).min(rows.len()),
+            rows.len()
+        );
+        let note = cut(draw, &note, col_w);
+        draw.text(&note, [x, height - 22.0], 0xFFA8A8A8, true);
+        return;
+    };
+
+    // 过滤 + 单页滑动
+    let indices: Vec<usize> = mat
+        .rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| !ui.hide_full || row.ignored || row.have < row.need)
+        .map(|(i, _)| i)
+        .collect();
+    let total_need: i64 = mat.rows.iter().map(|r| r.need.max(0) as i64).sum();
+    let total_have: i64 = mat.rows.iter().map(|r| r.have.max(0) as i64).sum();
+    let total_built: i64 = mat.rows.iter().map(|r| r.built.max(0) as i64).sum();
+    let row_h = 21.0;
+    let avail = height - y - 78.0;
+    let rows = ((avail / row_h).floor() as usize).clamp(4, 14);
+    *lock(&MAT_VISIBLE_ROWS) = rows;
+    let max_scroll = indices.len().saturating_sub(rows);
+    let scroll = (*lock(&MAT_SCROLL)).min(max_scroll);
+    *lock(&MAT_SCROLL) = scroll;
+
+    draw_buttons(
+        draw,
+        x,
+        y,
+        col_w,
+        &[
+            (Target::MatHideFull, if ui.hide_full { "隐藏不缺材料：开".to_string() } else { "隐藏不缺材料：关".to_string() }),
+        ],
+        hits,
+    );
+    y += 24.0;
+    // 表头
+    let col_item = x + 20.0;
+    let col_need = x + col_w * 0.48;
+    let col_have = x + col_w * 0.60;
+    let col_miss = x + col_w * 0.71;
+    let btn_w = (col_w * 0.105).clamp(42.0, 64.0);
+    let btn_rep = x + col_w - btn_w * 2.0 - 4.0;
+    let btn_ign = x + col_w - btn_w;
+    draw.text("物品", [col_item, y], 0xFFD0D0D0, true);
+    draw.text("总计", [col_need, y], 0xFFD0D0D0, true);
+    draw.text("已有", [col_have, y], 0xFFD0D0D0, true);
+    draw.text("缺失", [col_miss, y], 0xFFD0D0D0, true);
+    y += 15.0;
+    let first_shown = if indices.is_empty() { 0 } else { scroll + 1 };
+    let last_shown = (scroll + rows).min(indices.len());
+    text_line(
+        draw,
+        &format!(
+            "{} · {} 种材料 · 共需 {} · 已有 {}（含已搭 {}）· 显示 {}-{}（上下滑动查看剩余）",
+            model.name,
+            mat.rows.len(),
+            total_need,
+            total_have,
+            total_built,
+            first_shown,
+            last_shown
+        ),
+        0xFFA8A8A8,
+        x,
+        col_w,
+        &mut y,
+    );
+
+    // 记录列表可滑动区域
+    let list_top = y;
+    let list_h = rows as f32 * row_h;
+    *lock(&MAT_RECT) = [x, list_top, col_w, list_h];
+
+    for (row_offset, &idx) in indices.iter().enumerate().skip(scroll).take(rows) {
+        let row = &mat.rows[idx];
+        let rect = [x, y, col_w, row_h - 2.0];
+        draw.fill(rect, if row_offset % 2 == 0 { 0x28FFFFFF } else { 0x14FFFFFF });
+        let key = crate::hud::resolve_key_pub(host, &row.item);
+        if let Some(key) = key {
+            let _ = draw.item(key, [x + 4.0, y + 4.0], 11.0);
+        }
+        let name = crate::hud::local_name_pub(host, key, &row.item, &row.label);
+        let mut display = name;
+        if !row.replacement.is_empty() {
+            let rkey = crate::hud::resolve_key_pub(host, &row.replacement);
+            let rname = crate::hud::local_name_pub(host, rkey, &row.replacement, &row.replacement);
+            display = if row.ignored {
+                format!("{display}（已忽略）")
+            } else {
+                format!("{display} → {rname}")
+            };
+        } else if row.ignored {
+            display = format!("{display}（已忽略）");
+        }
+        let name_room = btn_rep - col_item - 6.0;
+        let shown = cut(draw, &display, name_room.max(20.0));
+        draw.text(&shown, [col_item, y + 4.0], if row.ignored { 0xFF888888 } else { 0xFFFFFFFF }, true);
+        draw.text(&row.need.to_string(), [col_need, y + 4.0], 0xFFFFFFFF, true);
+        draw.text(&row.have.to_string(), [col_have, y + 4.0], 0xFF7FD4FF, true);
+        let missing = if row.ignored { 0 } else { (row.need - row.have).max(0) };
+        draw.text(&missing.to_string(), [col_miss, y + 4.0], if missing > 0 { 0xFFFF7070 } else { 0xFF6BE58C }, true);
+
+        let rep_rect = [btn_rep, y, btn_w, row_h - 2.0];
+        let rep_label = if row.replacement.is_empty() { "替换" } else { "改回" };
+        let _ = draw.widget_button(rep_rect, &Text::literal(rep_label), true, hover(rep_rect));
+        hits.push((Target::MatReplace(idx), rep_rect));
+        let ign_rect = [btn_ign, y, btn_w, row_h - 2.0];
+        let ign_label = if row.ignored { "恢复" } else { "忽略" };
+        let _ = draw.widget_button(ign_rect, &Text::literal(ign_label), true, hover(ign_rect));
+        hits.push((Target::MatIgnore(idx), ign_rect));
+        y += row_h;
+    }
+    if indices.is_empty() {
+        draw.text("没有缺失材料了（已隐藏不缺项）", [x + 6.0, list_top + 4.0], 0xFF6BE58C, true);
+    }
+    // 右侧细滚动条
+    if indices.len() > rows {
+        let track_x = x + col_w + 3.0;
+        draw.fill([track_x, list_top, 3.0, list_h], 0x40FFFFFF);
+        let thumb_h = (list_h * rows as f32 / indices.len() as f32).max(12.0);
+        let thumb_y = list_top + (list_h - thumb_h) * scroll as f32 / max_scroll.max(1) as f32;
+        draw.fill([track_x, thumb_y, 3.0, thumb_h], 0xFF7FD4FF);
+        // 靠右放两个滚动按钮，点一下翻一行
+        let btn = [track_x - 1.0, list_top + list_h - 40.0, 14.0, 16.0];
+        let up = [track_x - 1.0, list_top, 14.0, 16.0];
+        let _ = draw.widget_button(up, &Text::literal("▲"), true, hover(up));
+        hits.push((Target::MatPage(-1), up));
+        let _ = draw.widget_button(btn, &Text::literal("▼"), true, hover(btn));
+        hits.push((Target::MatPage(1), btn));
+    }
+
+    draw_buttons(
+        draw,
+        x,
+        height - 56.0,
+        col_w,
+        &[(Target::Back, "返回主菜单".to_string())],
+        hits,
+    );
+    if let Some((text, _bad)) = lock(&STATUS).clone().filter(|(t, _)| !t.is_empty()) {
+        let fitted = cut(draw, &text, col_w);
+        draw.text(&fitted, [x, height - 24.0], 0xFF7FD4FF, true);
+    }
+}
+
+/// 替换目标方块：从候选列表里选一个替换方块
+fn draw_replace(host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits: &mut Vec<(Target, [f32; 4])>) {
+    screen_title(draw, width, "替换材料", "返回材料清单", hits);
+    let x = (width * 0.08).max(14.0);
+    let col_w = width - x * 2.0;
+    let mut y = 40.0;
+    let target = ui.replace_target.clone();
+    let mat = lock(&MAT_LIST).clone();
+    let Some(mat) = mat else {
+        text_line(draw, "材料清单还没读取完", 0xFFA8A8A8, x, col_w, &mut y);
+        *lock(&MAT_RECT) = [0.0; 4];
+        return;
+    };
+    let orig = mat.rows.iter().find(|r| r.item == target);
+    let orig_name = orig
+        .map(|row| {
+            let key = crate::hud::resolve_key_pub(host, &row.item);
+            crate::hud::local_name_pub(host, key, &row.item, &row.label)
+        })
+        .unwrap_or_else(|| target.clone());
+    text_line(draw, &format!("把「{orig_name}」替换成："), 0xFFFFFFFF, x, col_w, &mut y);
+    let cur = orig.map(|r| r.replacement.clone()).unwrap_or_default();
+    let clear = [x, y, col_w, 22.0];
+    let _ = draw.widget_button(clear, &Text::literal("恢复原方块（取消替换）"), true, hover(clear));
+    hits.push((Target::ReplaceClear, clear));
+    y += 30.0;
+
+    let row_h = 23.0;
+    let rows = (((height - y - 38.0) / row_h).floor() as usize).clamp(4, 12);
+    *lock(&MAT_VISIBLE_ROWS) = rows;
+    let max_scroll = mat.candidates.len().saturating_sub(rows);
+    let scroll = (*lock(&MAT_SCROLL)).min(max_scroll);
+    *lock(&MAT_SCROLL) = scroll;
+    text_line(
+        draw,
+        &format!(
+            "候选方块（{}-{} / 共 {} 个，上下滑动查看）",
+            if mat.candidates.is_empty() { 0 } else { scroll + 1 },
+            (scroll + rows).min(mat.candidates.len()),
+            mat.candidates.len()
+        ),
+        0xFFA8A8A8,
+        x,
+        col_w,
+        &mut y,
+    );
+    let list_top = y;
+    let list_h = rows as f32 * row_h;
+    *lock(&MAT_RECT) = [x, list_top, col_w, list_h];
+    for (idx, cand) in mat.candidates.iter().enumerate().skip(scroll).take(rows) {
+        let key = crate::hud::resolve_key_pub(host, &cand.item);
+        let name = crate::hud::local_name_pub(host, key, &cand.item, &cand.label);
+        let label = if cand.item == cur {
+            format!("  ✓ {name}（当前替换）")
+        } else if cand.have > 0 {
+            format!("  {name}（背包/箱子有 {}）", cand.have)
+        } else {
+            format!("  {name}")
+        };
+        let rect = [x, y, col_w, row_h - 2.0];
+        let _ = draw.widget_button(rect, &Text::literal(label.as_str()), true, hover(rect));
+        if let Some(key) = key {
+            let _ = draw.item(key, [x + 4.0, y + 4.0], 12.0);
+        }
+        hits.push((Target::ReplacePick(idx), rect));
+        y += row_h;
+    }
+    if mat.candidates.len() > rows {
+        let track_x = x + col_w + 3.0;
+        draw.fill([track_x, list_top, 3.0, list_h], 0x40FFFFFF);
+        let thumb_h = (list_h * rows as f32 / mat.candidates.len() as f32).max(12.0);
+        let thumb_y = list_top + (list_h - thumb_h) * scroll as f32 / max_scroll.max(1) as f32;
+        draw.fill([track_x, thumb_y, 3.0, thumb_h], 0xFF7FD4FF);
+    }
+}
+
+fn draw_layer(host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits: &mut Vec<(Target, [f32; 4])>) {
+    screen_title(draw, width, "分层搭建", "返回主菜单", hits);
+    let x = (width * 0.08).max(14.0);
+    let col_w = width - x * 2.0;
+    let mut y = 42.0;
+    let model = lock(&MODEL).clone();
+    let Some(model) = model else {
+        text_line(draw, "还没加载蓝图：先返回主菜单点「加载蓝图」", 0xFFA8A8A8, x, col_w, &mut y);
+        return;
+    };
+    let layers = model.layers.len().max(1);
+    let layer = ui.layer.min(layers.saturating_sub(1));
+    let layer_blocks: u64 = model
+        .layers
+        .get(layer)
+        .map(|runs| runs.iter().map(|run| u64::from(run.len)).sum())
+        .unwrap_or(0);
+    text_line(
+        draw,
+        &format!(
+            "{} · {}×{}×{} · 第 {}/{} 层（本层 {} 格）",
+            model.name, model.size[0], model.size[1], model.size[2], layer + 1, layers, layer_blocks
+        ),
+        0xFFFFFFFF,
+        x,
+        col_w,
+        &mut y,
+    );
+    if let Some((_, block)) = *lock(&AIM_GHOST) {
+        let (name, base, props) = ghost_text(host, &model, block);
+        let _ = base;
+        let line = if props.is_empty() {
+            format!("准星所指虚影：{name}")
+        } else {
+            format!("准星所指虚影：{name}（{props}）")
+        };
+        text_line(draw, &line, 0xFFFFE680, x, col_w, &mut y);
+    } else {
+        text_line(draw, "把准星对准虚影方块，这里会显示它是什么方块", 0xFFA8A8A8, x, col_w, &mut y);
+    }
+    y += 6.0;
+    draw_buttons(
+        draw,
+        x,
+        y,
+        col_w,
+        &[(
+            Target::Button(Btn::Whole),
+            if ui.whole { "预览：整栋（点击切单层）".to_string() } else { "预览：单层（点击切整栋）".to_string() },
+        )],
+        hits,
+    );
+    y += 28.0;
+    draw_buttons(
+        draw,
+        x,
+        y,
+        col_w,
+        &[
+            (Target::Button(Btn::Prev), "◀ 上一层".to_string()),
+            (Target::Button(Btn::Next), "下一层 ▶".to_string()),
+        ],
+        hits,
+    );
+    y += 34.0;
+    let personal = personal_world(host);
+    if personal {
+        draw_buttons(
+            draw,
+            x,
+            y,
+            col_w,
+            &[(
+                Target::Button(Btn::AutoLayer),
+                if ui.auto_layer { "自动升层：开（本层完自动搭上层）".to_string() } else { "自动升层：关".to_string() },
+            )],
+            hits,
+        );
+        y += 30.0;
+    }
+    text_line(
+        draw,
+        if ui.whole {
+            "当前显示整栋虚影。切到「单层」后只显示当前这一层，照着铺完这层再翻下一层。"
+        } else if personal && ui.auto_layer {
+            "当前只显示这一层；打开自动放置后，本层全部放完会自动翻到下一层继续搭。"
+        } else {
+            "当前只显示这一层的虚影；铺完这层后点「下一层」继续，整栋轮廓可随时切回。"
+        },
+        0xFFA8A8A8,
+        x,
+        col_w,
+        &mut y,
+    );
+}
+
+fn draw_auto(draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits: &mut Vec<(Target, [f32; 4])>) {
+    screen_title(draw, width, "自动放置", "返回主菜单", hits);
+    let x = (width * 0.08).max(14.0);
+    let col_w = width - x * 2.0;
+    let mut y = 42.0;
+    let model = lock(&MODEL).clone();
+    let origin = *lock(&ORIGIN);
+    let step = *lock(&STEP);
+    let Some(model) = model else {
+        text_line(draw, "还没加载蓝图：先返回主菜单点「加载蓝图」", 0xFFA8A8A8, x, col_w, &mut y);
+        return;
+    };
+    let layer = ui.layer.min(model.layers.len().saturating_sub(1));
+    let mode = if ui.whole {
+        "整栋".to_string()
+    } else {
+        format!("第 {}/{} 层", layer + 1, model.layers.len().max(1))
+    };
+    text_line(
+        draw,
+        &format!("{} · 放置范围：{}", model.name, mode),
+        0xFFFFFFFF,
+        x,
+        col_w,
+        &mut y,
+    );
+    text_line(
+        draw,
+        &match origin {
+            Some(o) => format!("落点 X {} Y {} Z {} · 步长 {} 格", o[0], o[1], o[2], step),
+            None => format!("落点未设定（默认身前空地）· 步长 {step} 格"),
+        },
+        0xFFA8A8A8,
+        x,
+        col_w,
+        &mut y,
+    );
+    if let Some((text, bad)) = lock(&STATUS).clone().filter(|(t, _)| !t.is_empty()) {
+        text_line(draw, &text, if bad { 0xFFFF8080 } else { 0xFF7FD4FF }, x, col_w, &mut y);
+    }
+    y += 6.0;
+    draw_buttons(
+        draw,
+        x,
+        y,
+        col_w,
+        &[(
+            Target::Button(Btn::Whole),
+            if ui.whole { "范围：整栋（点击切单层）".to_string() } else { "范围：单层（点击切整栋）".to_string() },
+        )],
+        hits,
+    );
+    draw_buttons(
+        draw,
+        x,
+        y,
+        col_w,
+        &[
+            (
+                Target::AutoPlaceToggle,
+                if ui.auto_place { "手持自动放置：开".to_string() } else { "手持自动放置：关".to_string() },
+            ),
+        ],
+        hits,
+    );
+    y += 32.0;
+    draw_buttons(
+        draw,
+        x,
+        y,
+        col_w,
+        &[(Target::AutoStart, "开启并回到游戏（按住右键放）".to_string())],
+        hits,
+    );
+    y += 38.0;
+    text_line(
+        draw,
+        "自动放置 = 拿上虚影对应的方块，不用按右键也会自动补上准星指向或附近（生存触距内，从玩家眼睛算 4.5 格）的对应虚影（速度与原版放置一致，约 5 格/秒，服务器原版也能用），带方块放置音效。",
+        0xFFA8A8A8,
+        x,
+        col_w,
+        &mut y,
+    );
+    text_line(
+        draw,
+        "位置微调已移到主菜单的「调整位置 / 原理图放置列表」；这里只控制范围与自动放置开关。",
+        0xFFFFC080,
+        x,
+        col_w,
+        &mut y,
+    );
+}
+
+fn draw_save(host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits: &mut Vec<(Target, [f32; 4])>) {
+    let _ = host;
+    screen_title(draw, width, "保存当前建筑为投影", "返回主菜单", hits);
+    let x = (width * 0.05).max(14.0);
+    let col_w = width - x * 2.0;
+    let mut y = 42.0;
+    let next_step = if ui.save_p1.is_none() {
+        1
+    } else if ui.save_p2.is_none() {
+        2
+    } else if ui.save_p3.is_none() {
+        3
+    } else {
+        4
+    };
+    let confirmed = ui.save_p1.is_some() as u8 + ui.save_p2.is_some() as u8 + ui.save_p3.is_some() as u8;
+    let guide = match next_step {
+        1 => "第 1 步：准星对准建筑底角方块，点「① 确认第1点」",
+        2 => "第 2 步：准星对准对角底角方块，点「② 确认大小」",
+        3 => "第 3 步：准星对准建筑最高处方块，点「③ 确认高度」",
+        _ => "3 个点已确认：检查虚线框范围，点「保存为投影文件」",
+    };
+    text_line(draw, guide, if next_step == 4 { 0xFF6BE58C } else { 0xFFFFFFFF }, x, col_w, &mut y);
+    text_line(
+        draw,
+        &format!("已确认 {confirmed}/3 个点（返回主菜单移动位置后仍保留）"),
+        0xFFA8A8A8,
+        x,
+        col_w,
+        &mut y,
+    );
+    if let Some((text, bad)) = lock(&STATUS).clone().filter(|(t, _)| !t.is_empty()) {
+        text_line(draw, &text, if bad { 0xFFFF8080 } else { 0xFF7FD4FF }, x, col_w, &mut y);
+    }
+    let p = |p: Option<[i32; 3]>, label: &str| -> String {
+        match p {
+            Some(q) => format!("{label}  X {} Y {} Z {}", q[0], q[1], q[2]),
+            None => format!("{label}  （未确认）"),
+        }
+    };
+    y += 2.0;
+    draw_touch_buttons(
+        draw,
+        x,
+        y,
+        col_w,
+        34.0,
+        &[
+            (Target::SavePoint(1), p(ui.save_p1, "① 确认第1点（大小起角）")),
+            (Target::SavePoint(2), p(ui.save_p2, "② 确认第2点（大小对角）")),
+        ],
+        hits,
+    );
+    y += 40.0;
+    draw_touch_buttons(
+        draw,
+        x,
+        y,
+        col_w,
+        34.0,
+        &[
+            (Target::SavePoint(3), p(ui.save_p3, "③ 确认第3点（高度上限）")),
+            (Target::SaveReset, "重新选点".to_string()),
+        ],
+        hits,
+    );
+    y += 42.0;
+    let mn = ui.save_min;
+    let mx = ui.save_max;
+    let valid = mn[0] <= mx[0] && mn[1] <= mx[1] && mn[2] <= mx[2];
+    if valid {
+        let size = [mx[0] - mn[0] + 1, mx[1] - mn[1] + 1, mx[2] - mn[2] + 1];
+        text_line(
+            draw,
+            &format!("范围 X {}~{} · Y {}~{} · Z {}~{}", mn[0], mx[0], mn[1], mx[1], mn[2], mx[2]),
+            0xFFFFFFFF,
+            x,
+            col_w,
+            &mut y,
+        );
+        text_line(
+            draw,
+            &format!("尺寸 {} × {} × {} 格（宽X × 高Y × 深Z）", size[0], size[1], size[2]),
+            0xFFA8A8A8,
+            x,
+            col_w,
+            &mut y,
+        );
+    } else {
+        text_line(draw, "尚未确认选区：按上面 3 步用准星取点", 0xFFA8A8A8, x, col_w, &mut y);
+    }
+    y += 6.0;
+    let ready = next_step == 4 && valid;
+    draw_touch_buttons(
+        draw,
+        x,
+        y,
+        col_w,
+        36.0,
+        &[(
+            Target::SaveRun,
+            if ready { "保存为投影文件".to_string() } else { "保存为投影文件（请先完成3步）".to_string() },
+        )],
+        hits,
+    );
+    let note = cut(draw, "第1、2点定水平大小 X/Z，第3点定高度 Y；黄色/青色线框就是实际保存范围。", col_w);
+    draw.text(&note, [x, height - 22.0], 0xFFA8A8A8, true);
+}
+
+fn draw_files(draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits: &mut Vec<(Target, [f32; 4])>) {
+    screen_title(draw, width, "加载原理图", "返回主菜单", hits);
+    let x = (width * 0.08).max(14.0);
+    let col_w = width - x * 2.0;
+    let mut y = 40.0;
+
+    if let Some((text, bad)) = lock(&STATUS).clone().filter(|(t, _)| !t.is_empty()) {
+        text_line(draw, &text, if bad { 0xFFFF8080 } else { 0xFF7FD4FF }, x, col_w, &mut y);
+    } else if let Some((name, progress)) = lock(&PARSING).as_ref().map(|p| (p.name.clone(), p.progress.clone())) {
+        text_line(draw, &format!("解析中 {name} · {progress}"), 0xFF7FD4FF, x, col_w, &mut y);
+    } else {
+        text_line(draw, "选一个 .litematic 投影；选中后自动返回世界显示彩色虚影", 0xFFA8A8A8, x, col_w, &mut y);
+    }
+
+    let names = files();
+    let row_h = 24.0;
+    let avail = height - y - 58.0;
+    let rows = ((avail / row_h).floor() as usize).clamp(3, 8);
+    *lock(&VISIBLE_ROWS) = rows;
+    let pages = names.len().div_ceil(rows).max(1);
+    let page = ui.page.min(pages - 1);
+    text_line(
+        draw,
+        &format!("投影文件（第 {}/{} 页，共 {} 个）", page + 1, pages, names.len()),
+        0xFFFFFFFF,
+        x,
+        col_w,
+        &mut y,
+    );
+
+    let current = lock(&MODEL).as_ref().map(|model| model.name.clone());
+    if names.is_empty() {
+        let text = if lock(&FILES).is_none() {
+            format!("正在读取 {} 目录…", DATA_DIR)
+        } else {
+            format!("{} 目录里没有 .litematic 文件", DATA_DIR)
+        };
+        text_line(draw, &text, 0xFFA8A8A8, x, col_w, &mut y);
+    } else {
+        let start = page * rows;
+        for (offset, name) in names.iter().enumerate().skip(start).take(rows) {
+            let rect = [x, y, col_w, 21.0];
+            let selected = current.as_deref() == Some(name.as_str());
+            let label = if selected {
+                format!("● {name}")
+            } else {
+                format!("  {name}")
+            };
+            let _ = draw.widget_button(rect, &Text::literal(label.as_str()), true, hover(rect));
+            hits.push((Target::Row(offset), rect));
+            y += row_h;
+        }
+    }
+
+    let pager_y = height - 36.0;
+    draw_buttons(
+        draw,
+        x,
+        pager_y,
+        col_w,
+        &[
+            (Target::Page(-1), "‹ 上一页".to_string()),
+            (Target::Page(1), "下一页 ›".to_string()),
+            (Target::Refresh, "刷新列表".to_string()),
+        ],
+        hits,
+    );
+}
+
+fn draw_placement(draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits: &mut Vec<(Target, [f32; 4])>) {
+    screen_title(draw, width, "调整投影位置", "返回主菜单", hits);
+    // 左侧面板：只占屏幕不到一半，右侧留空直视世界里的彩色虚影
+    let x = (MARGIN + 6.0).max(10.0);
+    let col_w = (width * 0.34).clamp(260.0, 480.0).min(width - x - 12.0);
+    draw.fill([0.0, 0.0, col_w + x * 2.0, height], 0x88000000);
+    let mut y = 42.0;
+    let model = lock(&MODEL).clone();
+    let origin = *lock(&ORIGIN);
+    let step = *lock(&STEP);
+
+    let info = match &model {
+        Some(model) => format!(
+            "{} · {}×{}×{} · {} 格 · 第 {}/{} 层",
+            model.name,
+            model.size[0],
+            model.size[1],
+            model.size[2],
+            model.total,
+            ui.layer.min(model.layers.len().saturating_sub(1)) + 1,
+            model.layers.len()
+        ),
+        None => "还没加载投影：先返回主菜单点「加载蓝图」".to_string(),
+    };
+    text_line(draw, &info, 0xFFFFFFFF, x, col_w, &mut y);
+    let pos = match origin {
+        Some(o) => format!("落点 X {}  Y {}  Z {}  · 步长 {}", o[0], o[1], o[2], step),
+        None => format!("落点未设定 · 步长 {step} 格"),
+    };
+    text_line(draw, &pos, 0xFF7FD4FF, x, col_w, &mut y);
+    if let Some((text, bad)) = lock(&STATUS).clone().filter(|(t, _)| !t.is_empty()) {
+        text_line(draw, &text, if bad { 0xFFFF8080 } else { 0xFFA8A8A8 }, x, col_w, &mut y);
+    }
+    y += 2.0;
+
+    // 快速落点
+    draw_touch_buttons(
+        draw,
+        x,
+        y,
+        col_w,
+        28.0,
+        &[
+            (Target::Button(Btn::Front), "身前".to_string()),
+            (Target::Button(Btn::Center), "居中".to_string()),
+            (Target::Button(Btn::Aim), "准星".to_string()),
+        ],
+        hits,
+    );
+    y += 32.0;
+
+    // 三轴大按钮：按住可连续移动
+    let labels = ["X 轴", "Y 轴", "Z 轴"];
+    for axis in 0..3usize {
+        let (minus, plus) = match axis {
+            0 => (Target::Button(Btn::MoveX(-1)), Target::Button(Btn::MoveX(1))),
+            1 => (Target::Button(Btn::MoveY(-1)), Target::Button(Btn::MoveY(1))),
+            _ => (Target::Button(Btn::MoveZ(-1)), Target::Button(Btn::MoveZ(1))),
+        };
+        draw_touch_buttons(
+            draw,
+            x,
+            y,
+            col_w,
+            28.0,
+            &[
+                (minus, format!("{}  − {}", labels[axis], step)),
+                (plus, format!("{}  ＋ {}", labels[axis], step)),
+            ],
+            hits,
+        );
+        y += 32.0;
+    }
+
+    let rot = *lock(&ROT);
+    let mir = *lock(&MIRROR);
+    draw_touch_buttons(
+        draw,
+        x,
+        y,
+        col_w,
+        26.0,
+        &[
+            (Target::Button(Btn::Step), format!("步长:{}格", step)),
+            (Target::Button(Btn::Rotate), format!("旋转:{}°", (rot & 3) * 90)),
+            (Target::Button(Btn::Mirror), format!("镜像:{}", if mir { "开" } else { "关" })),
+        ],
+        hits,
+    );
+    y += 30.0;
+    draw_touch_buttons(
+        draw,
+        x,
+        y,
+        col_w,
+        26.0,
+        &[
+            (Target::Button(Btn::Toggle), format!("预览:{}", if ui.preview { "开" } else { "关" })),
+            (Target::Button(Btn::Whole), format!("显示:{}", if ui.whole { "整栋" } else { "单层" })),
+            (Target::Button(Btn::Prev), "◀ 上层".to_string()),
+            (Target::Button(Btn::Next), "下层 ▶".to_string()),
+        ],
+        hits,
+    );
+    y += 30.0;
+    draw_touch_buttons(
+        draw,
+        x,
+        y,
+        col_w,
+        26.0,
+        &[
+            (Target::Button(Btn::Verify), "校验建筑".to_string()),
+            (Target::Unload, "卸载当前投影".to_string()),
+            (Target::Back, "返回主菜单".to_string()),
+        ],
+        hits,
+    );
+    let status_text = verify_summary();
+    let hint = status_text.unwrap_or_else(|| "点三轴 −/＋ 微调落点（长按连续移动）；右侧可直接看到虚影变化。".to_string());
+    let fitted = cut(draw, &hint, col_w);
+    draw.text(&fitted, [x, height - 22.0], 0xFFA8A8A8, true);
+}
+
+fn draw_config(draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits: &mut Vec<(Target, [f32; 4])>) {
+    screen_title(draw, width, "配置菜单", "返回主菜单", hits);
+    let x = (width * 0.08).max(14.0);
+    let col_w = width - x * 2.0;
+    let mut y = 46.0;
+    text_line(draw, "虚影显示设置（只影响本地预览）", 0xFFA8A8A8, x, col_w, &mut y);
+    y += 6.0;
+    let alpha_label = match ui.alpha_slot {
+        0 => "虚影不透明度:45%",
+        2 => "虚影不透明度:82%",
+        _ => "虚影不透明度:65%",
+    };
+    draw_buttons(
+        draw,
+        x,
+        y,
+        col_w,
+        &[
+            (
+                Target::Button(Btn::Toggle),
+                if ui.preview { "预览:开" } else { "预览:关" }.to_string(),
+            ),
+            (
+                Target::Button(Btn::Whole),
+                if ui.whole { "显示:整栋" } else { "显示:单层" }.to_string(),
+            ),
+            (Target::Button(Btn::Alpha), alpha_label.to_string()),
+        ],
+        hits,
+    );
+    y += 34.0;
+    let tip = "整栋模式会把连续层合并成彩色方块柱；单层模式只显示当前一层，可用滚轮或上层/下层切换。";
+    let fitted = cut(draw, tip, col_w);
+    draw.text(&fitted, [x, y], 0xFFA8A8A8, true);
+}
+
+fn draw_manager(draw: &mut dyn DrawContext, width: f32, height: f32, _ui: &Ui, hits: &mut Vec<(Target, [f32; 4])>) {
+    screen_title(draw, width, "原理图管理器", "返回主菜单", hits);
+    let x = (width * 0.08).max(14.0);
+    let col_w = width - x * 2.0;
+    let mut y = 46.0;
+    let model = lock(&MODEL).clone();
+    if let Some(model) = &model {
+        text_line(draw, &format!("已加载：{}", model.name), 0xFFFFFFFF, x, col_w, &mut y);
+        text_line(
+            draw,
+            &format!(
+                "尺寸 {}×{}×{} · 非空气 {} 格 · 虚影柱 {} 组{}",
+                model.size[0],
+                model.size[1],
+                model.size[2],
+                model.total,
+                model.boxes.len(),
+                if model.simplified { " · 已简化" } else { "" }
+            ),
+            0xFFA8A8A8,
+            x,
+            col_w,
+            &mut y,
+        );
+        if let Some(origin) = *lock(&ORIGIN) {
+            text_line(
+                draw,
+                &format!("落点 X {} Y {} Z {}", origin[0], origin[1], origin[2]),
+                0xFFA8A8A8,
+                x,
+                col_w,
+                &mut y,
+            );
+        }
+    } else {
+        text_line(draw, "当前没有已加载的投影。", 0xFFA8A8A8, x, col_w, &mut y);
+    }
+    y += 8.0;
+    draw_buttons(
+        draw,
+        x,
+        y,
+        col_w,
+        &[
+            (Target::Main(MainBtn::Load), "加载原理图".to_string()),
+            (Target::Unload, "卸载当前投影".to_string()),
+            (Target::Main(MainBtn::PlaceList), "调整位置（灵魂出窍）".to_string()),
+        ],
+        hits,
+    );
+}
+
+fn draw_notice(
+    draw: &mut dyn DrawContext,
+    width: f32,
+    height: f32,
+    title: &str,
+    lines: &[&str],
+    hits: &mut Vec<(Target, [f32; 4])>,
+) {
+    screen_title(draw, width, title, "返回主菜单", hits);
+    let x = (width * 0.08).max(14.0);
+    let col_w = width - x * 2.0;
+    let mut y = 50.0;
+    for line in lines {
+        text_line(draw, line, 0xFFE0E0E0, x, col_w, &mut y);
+        y += 2.0;
+    }
+    y += 10.0;
+    draw_buttons(
+        draw,
+        x,
+        y,
+        col_w,
+        &[(Target::Back, "返回主菜单".to_string())],
+        hits,
+    );
+}
+
+fn text_line(
+    draw: &mut dyn DrawContext,
+    text: &str,
+    color: u32,
+    x: f32,
+    width: f32,
+    row: &mut f32,
+) {
+    let fitted = cut(draw, text, width - 8.0);
+    draw.text(&fitted, [x + 4.0, *row], color, true);
+    *row += ROW;
+}
+
+/// 触屏大按钮：固定大高度，避免手机上误触和点不中
+fn draw_touch_buttons(
+    draw: &mut dyn DrawContext,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    list: &[(Target, String)],
+    hits: &mut Vec<(Target, [f32; 4])>,
+) {
+    if list.is_empty() {
+        return;
+    }
+    let gap = 5.0;
+    let n = list.len() as f32;
+    let w = ((width - gap * (n - 1.0)) / n).max(12.0);
+    let mut bx = x;
+    for (target, label) in list {
+        let rect = [bx, y, w, height];
+        let _ = draw.widget_button(rect, &Text::literal(label.as_str()), true, hover(rect));
+        hits.push((*target, rect));
+        bx += w + gap;
+    }
+}
+
+fn draw_buttons(
+    draw: &mut dyn DrawContext,
+    x: f32,
+    y: f32,
+    width: f32,
+    list: &[(Target, String)],
+    hits: &mut Vec<(Target, [f32; 4])>,
+) {
+    if list.is_empty() {
+        return;
+    }
+    let gap = 4.0;
+    let n = list.len() as f32;
+    let w = ((width - gap * (n - 1.0)) / n).max(12.0);
+    let mut bx = x;
+    for (target, label) in list {
+        let rect = [bx, y, w, BTN_H];
+        let _ = draw.widget_button(rect, &Text::literal(label.as_str()), true, hover(rect));
+        hits.push((*target, rect));
+        bx += w + gap;
+    }
+}
+
+/// 文本按可用宽度截断
+fn cut(draw: &mut dyn DrawContext, text: &str, room: f32) -> String {
+    if room <= 0.0 {
+        return String::new();
+    }
+    let width = draw.text_width(text);
+    if width <= room {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() || width <= 0.0 {
+        return String::new();
+    }
+    let per_char = width / chars.len() as f32;
+    let keep = ((room / per_char).floor() as usize).saturating_sub(1).max(1);
+    let keep = keep.min(chars.len().saturating_sub(1));
+    let mut out: String = chars[..keep].iter().collect();
+    out.push('…');
+    out
+}
+
+// ── 输入 ──────────────────────────────────────────────────────────────
+
+fn inside(rect: [f32; 4], px: f32, py: f32) -> bool {
+    rect[2] > 0.0
+        && px >= rect[0]
+        && px <= rect[0] + rect[2]
+        && py >= rect[1]
+        && py <= rect[1] + rect[3]
+}
+
+fn hover(rect: [f32; 4]) -> bool {
+    let [px, py] = *lock(&CURSOR);
+    px > 0.0 && inside(rect, px, py)
+}
+
+fn hit_target(px: f32, py: f32) -> Option<Target> {
+    lock(&HITS)
+        .iter()
+        .find(|(_, rect)| inside(*rect, px, py))
+        .map(|(target, _)| *target)
+}
+
+/// 当前材料/替换列表最多能滚多少行
+fn mat_max_scroll(screen: Screen, hide_full: bool) -> usize {
+    let rows = (*lock(&MAT_VISIBLE_ROWS)).max(1);
+    let list = lock(&MAT_LIST);
+    let Some(mat) = list.as_ref() else {
+        return 0;
+    };
+    match screen {
+        Screen::Replace => mat.candidates.len().saturating_sub(rows),
+        Screen::Materials => mat
+            .rows
+            .iter()
+            .filter(|row| !hide_full || row.ignored || row.have < row.need)
+            .count()
+            .saturating_sub(rows),
+        _ => 0,
+    }
+}
+
+fn scroll_materials(screen: Screen, hide_full: bool, delta: i32) {
+    if delta == 0 {
+        return;
+    }
+    let max = mat_max_scroll(screen, hide_full);
+    let mut scroll = lock(&MAT_SCROLL);
+    let next = (*scroll as i32 + delta).clamp(0, max as i32);
+    *scroll = next as usize;
+}
+
+pub fn touch(host: &mut dyn ClientHost, event: &mut TouchInputEvent) -> Flow {
+    let [mut width, mut height] = *lock(&SCREEN);
+    if width <= 0.0 || height <= 0.0 {
+        width = event.surface[0] as f32;
+        height = event.surface[1] as f32;
+    }
+    let rect = *lock(&RECT);
+    if width <= 0.0 || height <= 0.0 || rect[2] <= 0.0 {
+        return Flow::Continue;
+    }
+    let px = event.point[0] * width;
+    let py = event.point[1] * height;
+    *lock(&CURSOR) = [px, py];
+    let open = lock(&UI)
+        .as_ref()
+        .is_some_and(|ui| ui.screen != Screen::Closed);
+
+    // 列表拖动中：按手指位移滚动行
+    let dragging = lock(&DRAG).is_some_and(|d| d.id == event.id);
+    if dragging {
+        match event.phase {
+            1 | 2 => {
+                let (screen, hide_full) = lock(&UI)
+                    .as_ref()
+                    .map(|ui| (ui.screen, ui.hide_full))
+                    .unwrap_or((Screen::Closed, false));
+                let row_h = if screen == Screen::Replace { 23.0 } else { 21.0 };
+                let steps = {
+                    let mut guard = lock(&DRAG);
+                    let mut steps = 0i32;
+                    if let Some(drag) = guard.as_mut() {
+                        let dy = drag.last_y - py;
+                        drag.last_y = py;
+                        drag.accum += dy;
+                        steps = (drag.accum / row_h).trunc() as i32;
+                        if steps != 0 {
+                            drag.accum -= steps as f32 * row_h;
+                        }
+                    }
+                    steps
+                };
+                if steps != 0 {
+                    scroll_materials(screen, hide_full, steps);
+                }
+            }
+            _ => {}
+        }
+        if event.phase == 2 || event.phase == 3 {
+            *lock(&DRAG) = None;
+        }
+        return Flow::Cancel;
+    }
+
+    match event.phase {
+        0 => {
+            if open {
+                let (screen, in_list) = {
+                    let ui = lock(&UI);
+                    let screen = ui.as_ref().map(|u| u.screen).unwrap_or(Screen::Closed);
+                    (
+                        screen,
+                        matches!(screen, Screen::Materials | Screen::Replace)
+                            && inside(*lock(&MAT_RECT), px, py),
+                    )
+                };
+                if in_list && hit_target(px, py).is_none() {
+                    *lock(&PRESS) = None;
+                    *lock(&DRAG) = Some(DragState {
+                        id: event.id,
+                        last_y: py,
+                        accum: 0.0,
+                    });
+                    return Flow::Cancel;
+                }
+                let _ = screen;
+                *lock(&PRESS) = hit_target(px, py).map(|target| (event.id, target));
+                return Flow::Cancel;
+            }
+            if !inside(rect, px, py) {
+                return Flow::Continue;
+            }
+            match hit_target(px, py) {
+                Some(target @ (Target::Tab | Target::SavePoint(_) | Target::SpiritConfirm | Target::SpiritCancel)) => {
+                    *lock(&PRESS) = Some((event.id, target));
+                    Flow::Cancel
+                }
+                _ => Flow::Continue,
+            }
+        }
+        1 => {
+            if open || inside(rect, px, py) {
+                Flow::Cancel
+            } else {
+                Flow::Continue
+            }
+        }
+        2 | 3 => {
+            let pressed = lock(&PRESS).take();
+            let Some((id, target)) = pressed else {
+                return if open || inside(rect, px, py) {
+                    Flow::Cancel
+                } else {
+                    Flow::Continue
+                };
+            };
+            if id != event.id {
+                return Flow::Cancel;
+            }
+            if hit_target(px, py) == Some(target) {
+                act(host, target);
+            }
+            Flow::Cancel
+        }
+        _ => {
+            if open || inside(rect, px, py) {
+                Flow::Cancel
+            } else {
+                Flow::Continue
+            }
+        }
+    }
+}
+
+pub fn wheel(event: &mut MouseScrollingEvent) -> Flow {
+    let (screen, hide_full) = lock(&UI)
+        .as_ref()
+        .map(|ui| (ui.screen, ui.hide_full))
+        .unwrap_or((Screen::Closed, false));
+    if matches!(screen, Screen::Materials | Screen::Replace) {
+        let down = event.accumulated[1] < 0;
+        scroll_materials(screen, hide_full, if down { 1 } else { -1 });
+        return Flow::Cancel;
+    }
+    let placement = matches!(screen, Screen::Placement | Screen::Config);
+    if !placement {
+        return Flow::Continue;
+    }
+    let down = event.accumulated[1] < 0;
+    step_layer(if down { -1 } else { 1 });
+    Flow::Cancel
+}
+
+fn set_screen(screen: Screen) {
+    let mut guard = lock(&UI);
+    let ui = guard.get_or_insert_with(Ui::default);
+    ui.screen = screen;
+}
+
+fn send_save_request(host: &mut dyn ClientHost, center: [i32; 3], size: [i32; 3]) {
+    let existing = files();
+    let mut name = String::new();
+    for n in 1..=9999 {
+        let candidate = format!("saved_{n}.litematic");
+        if !existing.iter().any(|f| f == &candidate) {
+            name = candidate;
+            break;
+        }
+    }
+    if name.is_empty() {
+        name = "saved_build.litematic".to_string();
+    }
+    let req = crate::bridge::Request {
+        action: 3,
+        name,
+        center_x: center[0],
+        center_y: center[1],
+        center_z: center[2],
+        size_x: size[0],
+        size_y: size[1],
+        size_z: size[2],
+        ..Default::default()
+    };
+    if crate::bridge::send(host, &req) {
+        set_status(format!("已发送保存请求（{}×{}×{}），服务端扫描区域中…", size[0], size[1], size[2]), false);
+    } else {
+        set_status("没有连到同版本服务端：保存当前建筑需要服务器/单机也装本模组", true);
+    }
+}
+
+fn act(host: &mut dyn ClientHost, target: Target) {
+    let current_screen = lock(&UI)
+        .as_ref()
+        .map(|ui| ui.screen)
+        .unwrap_or(Screen::Closed);
+    match target {
+        Target::Tab => {
+            WANT_LIST.store(true, Ordering::Relaxed);
+            set_screen(Screen::Main);
+        }
+        Target::SpiritConfirm => finish_spirit(host, true),
+        Target::SpiritCancel => finish_spirit(host, false),
+        Target::Close => {
+            set_screen(Screen::Closed);
+            *lock(&PRESS) = None;
+        }
+        Target::Back => {
+            WANT_LIST.store(true, Ordering::Relaxed);
+            set_screen(Screen::Main);
+        }
+        Target::Refresh => {
+            WANT_LIST.store(true, Ordering::Relaxed);
+            set_status("已刷新投影文件列表", false);
+        }
+        Target::Unload => {
+            clear_local_blueprint();
+            *lock(&SPIRIT) = None;
+            let req = crate::bridge::Request { action: 23, ..Default::default() };
+            let _ = crate::bridge::send(host, &req);
+            set_status("已卸载当前投影", false);
+        }
+        Target::Page(direction) => page_by(direction),
+        Target::Row(index) => {
+            let names = files();
+            let Some(name) = names.get(index).cloned() else {
+                return;
+            };
+            if let Some(ui) = lock(&UI).as_mut() {
+                ui.pick = index;
+            }
+            // 选中蓝图：解析完成后自动进入灵魂出窍模式调整位置
+            SPIRIT_AFTER_LOAD.store(true, Ordering::Relaxed);
+            request_load(name.clone());
+            // 手动搭建：只加载本地虚影，不调用服务端自动搭建；选中后直接回到世界
+            set_screen(Screen::Closed);
+        }
+        Target::MatPage(direction) => {
+            let (screen, hide_full) = lock(&UI)
+                .as_ref()
+                .map(|u| (u.screen, u.hide_full))
+                .unwrap_or((Screen::Closed, false));
+            scroll_materials(screen, hide_full, direction);
+        }
+        Target::MatHideFull => {
+            if let Some(ui) = lock(&UI).as_mut() {
+                ui.hide_full = !ui.hide_full;
+                ui.mat_page = 0;
+            }
+            *lock(&MAT_SCROLL) = 0;
+        }
+        Target::MatIgnore(idx) => {
+            let row = lock(&MAT_LIST).as_ref().and_then(|m| m.rows.get(idx).cloned());
+            let Some(row) = row else {
+                return;
+            };
+            let req = crate::bridge::Request {
+                action: 5,
+                target_state: row.item.clone(),
+                ..Default::default()
+            };
+            if crate::bridge::send(host, &req) {
+                set_status(if row.ignored { "已恢复这种材料" } else { "已忽略这种材料：搭建时跳过" }, false);
+            } else {
+                set_status("没有连到同版本服务端：替换/忽略需要服务端也装本模组", true);
+            }
+        }
+        Target::MatReplace(idx) => {
+            let row = lock(&MAT_LIST).as_ref().and_then(|m| m.rows.get(idx).cloned());
+            let Some(row) = row else {
+                return;
+            };
+            if let Some(ui) = lock(&UI).as_mut() {
+                ui.replace_target = row.item;
+                ui.mat_page = 0;
+                ui.screen = Screen::Replace;
+            }
+            *lock(&MAT_SCROLL) = 0;
+        }
+        Target::ReplacePick(idx) => {
+            let (target, replacement) = {
+                let ui = lock(&UI).clone().unwrap_or_default();
+                let cand = lock(&MAT_LIST).as_ref().and_then(|m| m.candidates.get(idx).cloned());
+                match cand {
+                    Some(c) => (ui.replace_target, c.item),
+                    None => return,
+                }
+            };
+            let req = crate::bridge::Request {
+                action: 6,
+                target_state: target,
+                replacement,
+                ..Default::default()
+            };
+            if crate::bridge::send(host, &req) {
+                if let Some(ui) = lock(&UI).as_mut() {
+                    ui.mat_page = 0;
+                    ui.screen = Screen::Materials;
+                }
+                *lock(&MAT_SCROLL) = 0;
+                set_status("已设置替换：自动放置时使用替换方块", false);
+            } else {
+                set_status("没有连到同版本服务端：替换需要服务端也装本模组", true);
+            }
+        }
+        Target::ReplaceClear => {
+            let target = lock(&UI).as_ref().map(|u| u.replace_target.clone()).unwrap_or_default();
+            let req = crate::bridge::Request {
+                action: 6,
+                target_state: target,
+                replacement: String::new(),
+                ..Default::default()
+            };
+            if crate::bridge::send(host, &req) {
+                if let Some(ui) = lock(&UI).as_mut() {
+                    ui.mat_page = 0;
+                    ui.screen = Screen::Materials;
+                }
+                *lock(&MAT_SCROLL) = 0;
+                set_status("已恢复原方块", false);
+            } else {
+                set_status("没有连到同版本服务端：替换需要服务端也装本模组", true);
+            }
+        }
+        Target::QuickBuild => {
+            if !personal_world(host) {
+                set_status("服务器模式只显示虚影，自动搭建已关闭", true);
+                return;
+            }
+            let Some(model) = lock(&MODEL).clone() else {
+                set_status("先加载蓝图，再点一键搭建", true);
+                return;
+            };
+            let Some(origin) = current_origin(host, &model) else {
+                set_status("取不到落点，请先设置身前/居中/准星", true);
+                return;
+            };
+            let req = crate::bridge::Request {
+                action: 1,
+                name: model.name.clone(),
+                origin_x: origin[0],
+                origin_y: origin[1],
+                origin_z: origin[2],
+                layer: -1,
+                slow: 0,
+                ..Default::default()
+            };
+            if crate::bridge::send(host, &req) {
+                let slow_now = lock(&UI).as_ref().map(|u| u.slow).unwrap_or(false);
+                set_status(
+                    if slow_now { "已发送一键搭建请求：逐格慢速生成整栋蓝图" } else { "已发送一键搭建请求：服务端开始生成整栋蓝图" },
+                    false,
+                );
+            } else {
+                set_status("没有连到同版本服务端：一键搭建需要服务器/单机也装本模组", true);
+            }
+        }
+        Target::ChestBuild => {
+            if !personal_world(host) {
+                set_status("服务器模式只显示虚影，自动搭建已关闭", true);
+                return;
+            }
+            let Some(model) = lock(&MODEL).clone() else {
+                set_status("先加载或保存一个蓝图，再点扫描箱子一键搭建", true);
+                return;
+            };
+            let Some(origin) = current_origin(host, &model) else {
+                set_status("取不到落点，请先设置身前/居中/准星", true);
+                return;
+            };
+            let req = crate::bridge::Request {
+                action: 10,
+                name: model.name.clone(),
+                origin_x: origin[0],
+                origin_y: origin[1],
+                origin_z: origin[2],
+                layer: -1,
+                size_x: 16,
+                ..Default::default()
+            };
+            if crate::bridge::send(host, &req) {
+                set_status("正在检测附近 16 格内的箱子；材料够就直接开始搭建整栋蓝图…", false);
+            } else {
+                set_status("没有连到同版本服务端：扫描箱子搭建需要服务器/单机也装本模组", true);
+            }
+        }
+        Target::AutoSlow => {
+            if let Some(ui) = lock(&UI).as_mut() {
+                ui.slow = false;
+                let on = ui.slow;
+                set_status(
+                    if on { "已开启逐格搭建：每次只放 1 格，创造模式也可测试" } else { "已关闭逐格搭建：恢复快速整栋生成" },
+                    false,
+                );
+            }
+        }
+        Target::AutoPlaceToggle => {
+            if !personal_world(host) {
+                set_status("服务器模式只显示虚影，自动放置已关闭", true);
+                return;
+            }
+            if let Some(ui) = lock(&UI).as_mut() {
+                ui.auto_place = !ui.auto_place;
+                let on = ui.auto_place;
+                set_status(
+                    if on { "已开启手持自动放置：手持对应方块看虚影就会逐格放上去" } else { "已关闭手持自动放置" },
+                    false,
+                );
+            }
+        }
+        Target::AutoStart => {
+            if !personal_world(host) {
+                set_status("服务器模式只显示虚影，自动放置已关闭", true);
+                return;
+            }
+            if lock(&MODEL).is_none() {
+                set_status("先加载蓝图再自动放置", true);
+                return;
+            }
+            if let Some(ui) = lock(&UI).as_mut() {
+                ui.auto_place = true;
+                ui.screen = Screen::Closed;
+            }
+            set_status("已开启手持自动放置：回到游戏，手持虚影对应方块并按住右键", false);
+        }
+        Target::AutoStop => {
+            let req = crate::bridge::Request { action: 2, ..Default::default() };
+            if crate::bridge::send(host, &req) {
+                set_status("已发送停止放置请求", false);
+            } else {
+                set_status("没有连到同版本服务端", true);
+            }
+        }
+        Target::SaveStep(axis, delta) => {
+            if delta != 0 {
+                if let Some(ui) = lock(&UI).as_mut() {
+                    let slot = match axis {
+                        0 => &mut ui.save_w,
+                        1 => &mut ui.save_h,
+                        _ => &mut ui.save_d,
+                    };
+                    let next = (*slot + delta * 4).clamp(4, 64);
+                    *slot = next;
+                }
+            }
+        }
+        Target::SaveW | Target::SaveH | Target::SaveD => {
+            let sizes = [16, 32, 48, 64];
+            if let Some(ui) = lock(&UI).as_mut() {
+                let slot = match target {
+                    Target::SaveW => &mut ui.save_w,
+                    Target::SaveH => &mut ui.save_h,
+                    _ => &mut ui.save_d,
+                };
+                let pos = sizes.iter().position(|v| *v == *slot).unwrap_or(1);
+                *slot = sizes[(pos + 1) % sizes.len()];
+            }
+        }
+        Target::SaveAim => {
+            if let Some(ui) = lock(&UI).as_mut() {
+                ui.save_aim = !ui.save_aim;
+            }
+        }
+        Target::SaveBound(axis, is_max, delta) => {
+            if delta != 0
+                && let Some(ui) = lock(&UI).as_mut()
+            {
+                let v = if is_max {
+                    &mut ui.save_max
+                } else {
+                    &mut ui.save_min
+                };
+                v[axis as usize] = v[axis as usize].saturating_add(delta).clamp(-30_000_000, 30_000_000);
+                let mn = ui.save_min;
+                let mx = ui.save_max;
+                set_status(
+                    format!(
+                        "范围 X {}~{} · Y {}~{} · Z {}~{}",
+                        mn[0], mx[0], mn[1], mx[1], mn[2], mx[2]
+                    ),
+                    false,
+                );
+            }
+        }
+        Target::SaveBoundsStep => {
+            if let Some(ui) = lock(&UI).as_mut() {
+                ui.save_step = match ui.save_step {
+                    1 => 4,
+                    4 => 16,
+                    _ => 1,
+                };
+            }
+        }
+        Target::SaveCornerA => match host.raycast(64.0) {
+            Some(hit) => {
+                let p = [hit.block_x, hit.block_y, hit.block_z];
+                if let Some(ui) = lock(&UI).as_mut() {
+                    ui.save_min = p;
+                    for i in 0..3 {
+                        if ui.save_max[i] < p[i] {
+                            ui.save_max[i] = p[i];
+                        }
+                    }
+                }
+                set_status(format!("最小角已设为 X {} Y {} Z {}", p[0], p[1], p[2]), false);
+            }
+            None => set_status("准星没有对着方块，请指向建筑一角", true),
+        },
+        Target::SaveCornerB => match host.raycast(64.0) {
+            Some(hit) => {
+                let p = [hit.block_x, hit.block_y, hit.block_z];
+                if let Some(ui) = lock(&UI).as_mut() {
+                    ui.save_max = p;
+                    for i in 0..3 {
+                        if ui.save_min[i] > p[i] {
+                            ui.save_min[i] = p[i];
+                        }
+                    }
+                }
+                set_status(format!("最大角已设为 X {} Y {} Z {}", p[0], p[1], p[2]), false);
+            }
+            None => set_status("准星没有对着方块，请指向建筑对角", true),
+        },
+        Target::SaveCornerRun => {
+            match host.local_player().and_then(|p| p.entity().position(host)) {
+                Some(pos) => {
+                    let x = pos[0].floor() as i32;
+                    let y = pos[1].floor() as i32;
+                    let z = pos[2].floor() as i32;
+                    if let Some(ui) = lock(&UI).as_mut() {
+                        ui.save_min = [x - 8, y - 2, z - 8];
+                        ui.save_max = [x + 7, y + 9, z + 7];
+                    }
+                    set_status("已按玩家周围取 16×12×16 范围，可继续用 −/＋ 微调", false);
+                }
+                None => set_status("取不到玩家坐标", true),
+            }
+        }
+        Target::SavePoint(idx) => {
+            let Some(hit) = host.raycast(64.0) else {
+                set_status("准星没有对着方块，请先指向建筑上的目标方块", true);
+                return;
+            };
+            let p = [hit.block_x, hit.block_y, hit.block_z];
+            if let Some(ui) = lock(&UI).as_mut() {
+                match idx {
+                    1 => {
+                        ui.save_p1 = Some(p);
+                        ui.save_p2 = None;
+                        ui.save_p3 = None;
+                    }
+                    2 => {
+                        if ui.save_p1.is_none() {
+                            set_status("请先确认第1点", true);
+                            return;
+                        }
+                        ui.save_p2 = Some(p);
+                        ui.save_p3 = None;
+                    }
+                    _ => {
+                        if ui.save_p1.is_none() || ui.save_p2.is_none() {
+                            set_status("请先确认第1点和第2点（大小）", true);
+                            return;
+                        }
+                        ui.save_p3 = Some(p);
+                    }
+                }
+                recompute_save_bounds(ui);
+                ui.save_flow = true;
+                let mn = ui.save_min;
+                let mx = ui.save_max;
+                let done = ui.save_p1.is_some() && ui.save_p2.is_some() && ui.save_p3.is_some();
+                // 触屏上菜单是全屏遮罩，开着菜单没法转视角瞄准：前两点确认完先收起菜单，
+                // 世界左上角会出现「记②/记③」按钮，对着下一个点一键记录
+                if !done {
+                    ui.screen = Screen::Closed;
+                }
+                set_status(
+                    format!(
+                        "点{}已记录 X {} Y {} Z {} · 范围 X {}~{} Y {}~{} Z {}~{}{}",
+                        idx, p[0], p[1], p[2], mn[0], mx[0], mn[1], mx[1], mn[2], mx[2],
+                        if done { " · 可以保存了" } else { " · 对准下一个点，点左上角「记点」" }
+                    ),
+                    false,
+                );
+            }
+        }
+        Target::SaveReset => {
+            if let Some(ui) = lock(&UI).as_mut() {
+                ui.save_p1 = None;
+                ui.save_p2 = None;
+                ui.save_p3 = None;
+                recompute_save_bounds(ui);
+            }
+            set_status("已清空选点：从第1点重新开始", false);
+        }
+        Target::SaveRun => {
+            let ui = lock(&UI).clone().unwrap_or_default();
+            if ui.save_p1.is_none() || ui.save_p2.is_none() || ui.save_p3.is_none() {
+                set_status("请先用准星依次确认第1点、第2点（大小）和第3点（高度）", true);
+                return;
+            }
+            start_client_save(host, ui.save_min, ui.save_max);
+        }
+        Target::Main(button) => match button {
+            MainBtn::PlaceList => {
+                if lock(&MODEL).is_none() {
+                    set_status("先加载蓝图，再调整位置", true);
+                } else if !start_spirit(host) && lock(&MODEL).is_some() {
+                    // 服务端没有本模组（无法切旁观）：退回旧版坐标微调面板
+                    set_screen(Screen::Placement);
+                }
+            }
+            MainBtn::Loaded => set_screen(Screen::Manager),
+            MainBtn::Load => {
+                WANT_LIST.store(true, Ordering::Relaxed);
+                set_screen(Screen::Files);
+            }
+            MainBtn::UnloadBlueprint => {
+                // 右侧进度/材料面板随卸载立刻消失（本机面板直接清，服务端面板让它隐藏）
+                clear_local_blueprint();
+                let req = crate::bridge::Request { action: 23, ..Default::default() };
+                let _ = crate::bridge::send(host, &req);
+                *lock(&SPIRIT) = None;
+                set_status("已卸载当前蓝图", false);
+            }
+            MainBtn::Materials => {
+                if let Some(ui) = lock(&UI).as_mut() {
+                    ui.mat_page = 0;
+                    ui.screen = Screen::Materials;
+                }
+                *lock(&MAT_SCROLL) = 0;
+                if let Some(model) = lock(&MODEL).as_ref().map(|m| m.name.clone()) {
+                    let req = crate::bridge::Request {
+                        action: 4,
+                        name: model,
+                        ..Default::default()
+                    };
+                    if crate::bridge::send(host, &req) {
+                        set_status("正在读取材料清单（含已有数量）…", false);
+                    } else {
+                        set_status("没有连到同版本服务端：已有数量需要服务端也装本模组", true);
+                    }
+                }
+            }
+            MainBtn::QuickBuild => {
+                // 走和一键搭建相同的处理
+                act(host, Target::QuickBuild);
+            }
+            MainBtn::Layer => {
+                if personal_world(host) {
+                    set_screen(Screen::Layer);
+                } else {
+                    set_status("服务器模式只显示虚影，分层自动搭建已关闭", true);
+                }
+            }
+            MainBtn::Auto => {
+                if personal_world(host) {
+                    set_screen(Screen::Auto);
+                } else {
+                    set_status("服务器模式只显示虚影，自动放置已关闭", true);
+                }
+            }
+            MainBtn::SaveWorld => {
+                // 已确认的点保留：可以返回世界移动位置，再回来接着确认下一个点
+                let (confirmed, bounds) = {
+                    let mut guard = lock(&UI);
+                    let ui = guard.get_or_insert_with(Ui::default);
+                    recompute_save_bounds(ui);
+                    let n = ui.save_p1.is_some() as u8 + ui.save_p2.is_some() as u8 + ui.save_p3.is_some() as u8;
+                    (n, (ui.save_min, ui.save_max))
+                };
+                if let Some(ui) = lock(&UI).as_mut() {
+                    ui.save_flow = true;
+                }
+                if confirmed > 0 {
+                    set_status(
+                        format!(
+                            "已确认 {confirmed}/3 个点 · 当前范围 X {}~{} Y {}~{} Z {}~{}",
+                            bounds.0[0], bounds.1[0], bounds.0[1], bounds.1[1], bounds.0[2], bounds.1[2]
+                        ),
+                        false,
+                    );
+                } else {
+                    set_status("用准星依次确认 3 个点：第1、2点定大小，第3点定高度", false);
+                }
+                set_screen(Screen::Save);
+            }
+            MainBtn::RegionEditor => set_screen(Screen::Region),
+            MainBtn::SelectionBrowser => set_screen(Screen::Browser),
+            MainBtn::SelectionMode => {
+                if let Some(ui) = lock(&UI).as_mut() {
+                    ui.selection_advanced = !ui.selection_advanced;
+                }
+            }
+            MainBtn::Config => set_screen(Screen::Config),
+            MainBtn::Manager => set_screen(Screen::Manager),
+            MainBtn::Tasks => set_screen(Screen::Tasks),
+            MainBtn::ToolMode => {
+                if lock(&MODEL).is_none() {
+                    set_status("先加载蓝图，再调整位置", true);
+                } else if !start_spirit(host) && lock(&MODEL).is_some() {
+                    set_screen(Screen::Placement);
+                }
+            }
+        },
+        Target::Button(button) => match button {
+            Btn::Toggle => {
+                if let Some(ui) = lock(&UI).as_mut() {
+                    ui.preview = !ui.preview;
+                }
+            }
+            Btn::Whole => {
+                if let Some(ui) = lock(&UI).as_mut() {
+                    ui.whole = !ui.whole;
+                }
+            }
+            Btn::Prev => step_layer(-1),
+            Btn::Next => step_layer(1),
+            Btn::AutoLayer => {
+                if !personal_world(host) {
+                    set_status("服务器模式只显示虚影，自动升层已关闭", true);
+                    return;
+                }
+                if let Some(ui) = lock(&UI).as_mut() {
+                    ui.auto_layer = !ui.auto_layer;
+                    let on = ui.auto_layer;
+                    set_status(
+                        if on { "已开启自动升层：一层搭完自动往上继续" } else { "已关闭自动升层" },
+                        false,
+                    );
+                }
+            }
+            Btn::Alpha => {
+                if let Some(ui) = lock(&UI).as_mut() {
+                    ui.alpha_slot = (ui.alpha_slot + 1) % 3;
+                }
+            }
+            Btn::Front => match lock(&MODEL).clone() {
+                Some(model) => match front_origin(host, &model) {
+                    Some(origin) => {
+                        *lock(&ORIGIN) = Some(origin);
+                        set_status(
+                            format!(
+                                "落点：身前 X {} Y {} Z {}",
+                                origin[0], origin[1], origin[2]
+                            ),
+                            false,
+                        );
+                    }
+                    None => set_status("取不到你的坐标", true),
+                },
+                None => set_status("先加载一个投影", true),
+            },
+            Btn::Center => match lock(&MODEL).clone() {
+                Some(model) => match center_origin(host, &model) {
+                    Some(origin) => {
+                        *lock(&ORIGIN) = Some(origin);
+                        set_status(
+                            format!(
+                                "落点：居中 X {} Y {} Z {}",
+                                origin[0], origin[1], origin[2]
+                            ),
+                            false,
+                        );
+                    }
+                    None => set_status("取不到你的坐标", true),
+                },
+                None => set_status("先加载一个投影", true),
+            },
+            Btn::Aim => match lock(&MODEL).clone() {
+                Some(model) => match aim_origin(host, &model) {
+                    Some(origin) => {
+                        *lock(&ORIGIN) = Some(origin);
+                        set_status(
+                            format!(
+                                "落点：准星 X {} Y {} Z {}",
+                                origin[0], origin[1], origin[2]
+                            ),
+                            false,
+                        );
+                    }
+                    None => set_status("准星没有对着方块", true),
+                },
+                None => set_status("先加载一个投影", true),
+            },
+            Btn::Step => {
+                let next = match *lock(&STEP) {
+                    1 => 4,
+                    4 => 16,
+                    _ => 1,
+                };
+                *lock(&STEP) = next;
+                set_status(format!("移动步长：{next} 格"), false);
+            }
+            Btn::MoveX(dx) => shift_origin(host, dx, 0, 0),
+            Btn::MoveY(dy) => shift_origin(host, 0, dy, 0),
+            Btn::MoveZ(dz) => shift_origin(host, 0, 0, dz),
+            Btn::Rotate => {
+                let mut r = lock(&ROT);
+                *r = (*r + 1) & 3;
+                drop(r);
+                reapply_transform(host);
+            }
+            Btn::Mirror => {
+                let mut m = lock(&MIRROR);
+                *m = !*m;
+                drop(m);
+                reapply_transform(host);
+            }
+            Btn::Verify => start_verify(host),
+        },
+    }
+    let _ = current_screen;
+}
+
+/// 旋转/镜像改动后：本地按新朝向重解析预览，同时通知服务端按新朝向重载蓝图。
+fn reapply_transform(host: &mut dyn ClientHost) {
+    *lock(&VERIFY) = None;
+    let rot = *lock(&ROT);
+    let mirror = *lock(&MIRROR);
+    let label = format!("已设为旋转 {}° {}", (rot & 3) * 90, if mirror { "镜像" } else { "原像" });
+    set_status(format!("{label}，正在重载预览…"), false);
+    if let Some(model) = lock(&MODEL).clone() {
+        request_load(model.name.clone());
+    }
+    let req = crate::bridge::Request {
+        action: 9,
+        rot: (rot & 3) as i32,
+        mirror: i32::from(mirror),
+        ..Default::default()
+    };
+    let _ = crate::bridge::send(host, &req);
+}
+
+fn verify_summary() -> Option<String> {
+    let guard = lock(&VERIFY);
+    let v = guard.as_ref()?;
+    Some(if v.done {
+        match v.samples.first() {
+            Some(sample) => format!("校验完成：缺失 {} · 错误 {} · 多余 {} · 例：{}", v.missing, v.wrong, v.extra, sample),
+            None => format!("校验完成：缺失 {} · 错误 {} · 多余 {}", v.missing, v.wrong, v.extra),
+        }
+    } else {
+        format!("校验中 {}%：缺失 {} · 错误 {} · 多余 {}", v.cursor * 100 / v.volume.max(1), v.missing, v.wrong, v.extra)
+    })
+}
+
+fn start_verify(host: &dyn ClientHost) {
+    let Some(model) = lock(&MODEL).clone() else {
+        set_status("先加载一个投影", true);
+        return;
+    };
+    let volume = (model.size[0].max(0) as i64) * (model.size[1].max(0) as i64) * (model.size[2].max(0) as i64);
+    if volume <= 0 || volume > 600_000 || model.total > 200_000 {
+        set_status("投影太大（超过 60 万格或 20 万非空气方块），暂不支持逐格校验", true);
+        return;
+    }
+    let Some(mut origin) = current_origin(host, &model) else {
+        set_status("先设置落点再校验", true);
+        return;
+    };
+    if !model.layers.is_empty() {
+        // 空层也可能有世界方块，origin 按模型底面即可
+        let _ = &mut origin;
+    }
+    let mut expected = HashMap::new();
+    for (y, layer) in model.layers.iter().enumerate() {
+        for run in layer {
+            if model.palette.get(run.block as usize).map(|t| crate::is_air_state(t)).unwrap_or(true) { continue; }
+            for j in 0..run.len {
+                expected.insert((run.x as i32 + j as i32, y as i32, run.z as i32), run.block);
+            }
+        }
+    }
+    *lock(&VERIFY) = Some(Verify {
+        expected,
+        cursor: 0,
+        volume: volume as usize,
+        missing: 0,
+        wrong: 0,
+        extra: 0,
+        done: false,
+        samples: Vec::new(),
+        cells: Vec::new(),
+    });
+    set_status("开始校验：逐 tick 比对虚影与实际方块…", false);
+}
+
+/// 由准星确认的 3 个点计算精确 XYZ 选区：
+/// p1/p2 定水平 X/Z 范围与底角高度，p3 定高度上限。
+fn recompute_save_bounds(ui: &mut Ui) {
+    let Some(p1) = ui.save_p1 else {
+        ui.save_min = [0, 0, 0];
+        ui.save_max = [-1, 0, 0];
+        return;
+    };
+    let Some(p2) = ui.save_p2 else {
+        ui.save_min = p1;
+        ui.save_max = p1;
+        return;
+    };
+    let xmin = p1[0].min(p2[0]);
+    let xmax = p1[0].max(p2[0]);
+    let zmin = p1[2].min(p2[2]);
+    let zmax = p1[2].max(p2[2]);
+    let base = p1[1].min(p2[1]);
+    let Some(p3) = ui.save_p3 else {
+        ui.save_min = [xmin, base, zmin];
+        ui.save_max = [xmax, base, zmax];
+        return;
+    };
+    let top = p3[1];
+    ui.save_min = [xmin, base.min(top), zmin];
+    ui.save_max = [xmax, base.max(top), zmax];
+}
+
+/// 启动客户端本地保存：把 [min,max] 闭区间按 X→Y→Z 顺序扫进 .litematic。
+fn start_client_save(host: &mut dyn ClientHost, a: [i32; 3], b: [i32; 3]) {
+    if lock(&CLIENT_SAVE).is_some() {
+        set_status("上一个投影还在保存，请稍等…", true);
+        return;
+    }
+    let min = [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])];
+    let max = [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])];
+    let size = [max[0] - min[0] + 1, max[1] - min[1] + 1, max[2] - min[2] + 1];
+    if size.iter().any(|v| *v < 1 || *v > 512) {
+        set_status(format!("选区尺寸 {}×{}×{} 不合法（每轴最多 512 格）", size[0], size[1], size[2]), true);
+        return;
+    }
+    let total_i64 = size[0] as i64 * size[1] as i64 * size[2] as i64;
+    if total_i64 > 8_000_000 {
+        set_status("选区太大（最多 800 万格，可把选区拉小一点）", true);
+        return;
+    }
+    let total = total_i64 as usize;
+    let existing = list_files(host);
+    let mut name = String::new();
+    for n in 1..=9999 {
+        let candidate = format!("saved_{n}.litematic");
+        if !existing.iter().any(|f| f == &candidate) {
+            name = candidate;
+            break;
+        }
+    }
+    if name.is_empty() {
+        name = "saved_build.litematic".to_string();
+    }
+    *lock(&CLIENT_SAVE) = Some(ClientSaveJob {
+        name,
+        min,
+        size,
+        cursor: 0,
+        total,
+        palette: Vec::new(),
+        grid: vec![0u16; total],
+        state_cache: HashMap::new(),
+        ticks: 0,
+    });
+    set_status(
+        format!(
+            "开始保存：X {}~{} · Y {}~{} · Z {}~{}（{}×{}×{}，{} 格）",
+            min[0], max[0], min[1], max[1], min[2], max[2], size[0], size[1], size[2], total
+        ),
+        false,
+    );
+}
+
+fn client_save_tick(host: &dyn ClientHost) {
+    const PER_TICK: usize = 8192;
+    let mut job = {
+        let mut guard = lock(&CLIENT_SAVE);
+        match guard.take() {
+            Some(job) => job,
+            None => return,
+        }
+    };
+    let Some(level) = host.local_player().and_then(|p| p.entity().level(host)) else {
+        set_status("取不到当前维度，保存失败", true);
+        return;
+    };
+    let sx = job.size[0] as usize;
+    let sz = job.size[2] as usize;
+    let mut done = 0usize;
+    while job.cursor < job.total && done < PER_TICK {
+        let idx = job.cursor;
+        let lx = (idx % sx) as i32;
+        let rem = idx / sx;
+        let lz = (rem % sz) as i32;
+        let ly = (rem / sz) as i32;
+        let pos = [job.min[0] + lx, job.min[1] + ly, job.min[2] + lz];
+        let entry = match level.block_state(host, pos) {
+            Some(st) => {
+                if let Some(index) = job.state_cache.get(&st).copied() {
+                    index
+                } else {
+                    let text = host
+                        .block_state_string(st)
+                        .unwrap_or_else(|| "minecraft:air".to_string());
+                    let index = match job.palette.iter().position(|s| *s == text) {
+                        Some(index) => index as u16,
+                        None => {
+                            if job.palette.len() >= 65534 {
+                                set_status("方块种类太多，超出单区域上限", true);
+                                return;
+                            }
+                            job.palette.push(text);
+                            (job.palette.len() - 1) as u16
+                        }
+                    };
+                    job.state_cache.insert(st, index);
+                    index
+                }
+            }
+            None => {
+                // 区块未加载时记空气，避免整栋保存失败
+                match job.palette.iter().position(|s| s == "minecraft:air") {
+                    Some(index) => index as u16,
+                    None => {
+                        job.palette.push("minecraft:air".to_string());
+                        (job.palette.len() - 1) as u16
+                    }
+                }
+            }
+        };
+        job.grid[idx] = entry;
+        job.cursor += 1;
+        done += 1;
+    }
+    job.ticks += 1;
+    if job.cursor < job.total {
+        let percent = job.cursor * 100 / job.total.max(1);
+        if job.ticks % 10 == 0 {
+            set_status(format!("正在扫描建筑并保存投影… {percent}%"), false);
+        }
+        *lock(&CLIENT_SAVE) = Some(job);
+        return;
+    }
+    let bytes = crate::litematic_write::build_litematic(
+        &job.name,
+        host.server_data_version(),
+        job.size,
+        &job.palette,
+        &job.grid,
+    );
+    let relative = format!("{DATA_DIR}/{}", job.name);
+    let result = match ConfigPath::new(&relative) {
+        Ok(path) => host.data_files().write(&path, &bytes).map_err(|e| format!("{e:?}")),
+        Err(e) => Err(format!("{e:?}")),
+    };
+    match result {
+        Ok(()) => {
+            WANT_LIST.store(true, Ordering::Relaxed);
+            let max = [
+                job.min[0] + job.size[0] - 1,
+                job.min[1] + job.size[1] - 1,
+                job.min[2] + job.size[2] - 1,
+            ];
+            set_status(
+                format!(
+                    "已保存 {}（{}×{}×{} 格）· X {}~{} Y {}~{} Z {}~{}",
+                    job.name,
+                    job.size[0], job.size[1], job.size[2],
+                    job.min[0], max[0], job.min[1], max[1], job.min[2], max[2]
+                ),
+                false,
+            );
+        }
+        Err(err) => set_status(format!("写入投影文件失败：{err}"), true),
+    }
+}
+
+/// 每个客户端 tick 扫描一小批格，避免占满单次 100ms 预算。
+fn verify_tick(host: &dyn ClientHost) {
+    let mut guard = lock(&VERIFY);
+    let Some(v) = guard.as_mut() else { return };
+    if v.done { return; }
+    let Some(model) = lock(&MODEL).clone() else { *guard = None; return; };
+    let Some(origin) = *lock(&ORIGIN) else { return; };
+    let Some(player) = host.local_player() else { return };
+    let Some(level) = player.entity().level(host) else { return };
+    let sx = model.size[0].max(1) as usize;
+    let sy = model.size[1].max(1) as usize;
+    let sz = model.size[2].max(1) as usize;
+    let budget = 96usize;
+    let end = (v.cursor + budget).min(v.volume);
+    while v.cursor < end {
+        let i = v.cursor;
+        v.cursor += 1;
+        let lx = (i % sx) as i32;
+        let rest = i / sx;
+        let lz = (rest % sz) as i32;
+        let ly = (rest / sz) as i32;
+        let pos = [origin[0] + lx, origin[1] + ly, origin[2] + lz];
+        let Some(actual) = level.block_state(host, pos) else { continue };
+        let actual_name = actual.block().id(host);
+        let actual_air = actual_name == "minecraft:air" || actual_name == "minecraft:cave_air" || actual_name == "minecraft:void_air";
+        match v.expected.get(&(lx, ly, lz)).copied() {
+            Some(block) => {
+                let want = model.palette.get(block as usize).map(|s| s.split('[').next().unwrap_or(s).trim()).unwrap_or("");
+                if actual_air {
+                    v.missing += 1;
+                    if v.cells.len() < 400 { v.cells.push((lx, ly, lz, 0)); }
+                    if v.samples.len() < 6 { v.samples.push(format!("缺 {} {} {} 应为 {}", pos[0], pos[1], pos[2], want)); }
+                } else if want != actual_name {
+                    v.wrong += 1;
+                    if v.cells.len() < 400 { v.cells.push((lx, ly, lz, 1)); }
+                    if v.samples.len() < 6 { v.samples.push(format!("错 {} {} {} 应为 {} 实为 {}", pos[0], pos[1], pos[2], want, actual_name)); }
+                }
+            }
+            None => {
+                if !actual_air {
+                    v.extra += 1;
+                    if v.cells.len() < 400 { v.cells.push((lx, ly, lz, 2)); }
+                    if v.samples.len() < 6 { v.samples.push(format!("多 {} {} {} 实为 {}", pos[0], pos[1], pos[2], actual_name)); }
+                }
+            }
+        }
+    }
+    if v.cursor >= v.volume {
+        v.done = true;
+        let msg = format!("校验完成：缺失 {} · 错误 {} · 多余 {}", v.missing, v.wrong, v.extra);
+        drop(guard);
+        set_status(msg, false);
+    }
+}
+
+fn shift_origin(host: &dyn ClientHost, dx: i32, dy: i32, dz: i32) {
+    *lock(&VERIFY) = None;
+    let Some(model) = lock(&MODEL).clone() else {
+        set_status("先加载一个投影", true);
+        return;
+    };
+    let Some(mut origin) = current_origin(host, &model) else {
+        set_status("取不到你的坐标", true);
+        return;
+    };
+    let step = *lock(&STEP);
+    origin[0] += dx * step;
+    origin[1] += dy * step;
+    origin[2] += dz * step;
+    *lock(&ORIGIN) = Some(origin);
+    set_status(
+        format!("落点：X {} Y {} Z {}", origin[0], origin[1], origin[2]),
+        false,
+    );
+}
+
+fn page_by(direction: i32) {
+    let names = files();
+    let rows = (*lock(&VISIBLE_ROWS)).max(1);
+    let pages = names.len().div_ceil(rows).max(1) as i32;
+    if let Some(ui) = lock(&UI).as_mut() {
+        let page = ui.page as i32 + direction;
+        ui.page = page.clamp(0, pages - 1) as usize;
+    }
+}
+
+/// 上下翻一层（跳过空层）
+fn step_layer(direction: i32) {
+    let model = lock(&MODEL).clone();
+    let Some(model) = model else {
+        return;
+    };
+    let mut cached = lock(&UI);
+    let Some(ui) = cached.as_mut() else {
+        return;
+    };
+    let mut layer = ui.layer as i32 + direction;
+    while layer >= 0 && (layer as usize) < model.layers.len() {
+        if !model.layers[layer as usize].is_empty() {
+            ui.layer = layer as usize;
+            return;
+        }
+        layer += direction;
+    }
+}
+
+/// 客户端 tick 里的解析推进（供钩子调用）
+pub fn tick_hook(host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
+    tick(host);
+}

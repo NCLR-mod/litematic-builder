@@ -1,0 +1,1 @@
+{"textures":{"p0_particle":"minecraft:block/ladder","p0_texture":"minecraft:block/ladder","particle":"minecraft:block/ladder"},"elements":[{"from":[15.2,0,0.0],"to":[15.2,16,16.0],"shade":false,"faces":{"west":{"uv":[0,0,16,16],"texture":"#p0_texture","tintindex":0},"east":{"uv":[16,0,0,16],"texture":"#p0_texture","tintindex":0}}}],"render_type":"cutout"}

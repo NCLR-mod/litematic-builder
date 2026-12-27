@@ -1,0 +1,1 @@
+{"textures":{"p0_particle":"minecraft:block/vine","p0_vine":"minecraft:block/vine","particle":"minecraft:block/vine"},"elements":[{"from":[15.2,0,0],"to":[15.2,16,16],"shade":false,"faces":{"east":{"uv":[16,0,0,16],"texture":"#p0_vine","tintindex":0},"west":{"uv":[0,0,16,16],"texture":"#p0_vine","tintindex":0}}}],"render_type":"cutout"}

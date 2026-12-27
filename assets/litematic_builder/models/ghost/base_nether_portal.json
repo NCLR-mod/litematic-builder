@@ -1,0 +1,1 @@
+{"textures":{"p0_particle":"minecraft:block/nether_portal","p0_portal":"minecraft:block/nether_portal","particle":"minecraft:block/nether_portal"},"elements":[{"from":[0,0,6],"to":[16,16,10],"faces":{"north":{"uv":[0,0,16,16],"texture":"#p0_portal","tintindex":0},"south":{"uv":[0,0,16,16],"texture":"#p0_portal","tintindex":0}}}],"render_type":"cutout"}
