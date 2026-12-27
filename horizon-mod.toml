@@ -1,7 +1,7 @@
 id = "litematic_builder"
 name = "投影搭建器"
-version = "0.27.48"
-description = """0.27.48：修复虚影模型上下朝向翻转（X轴旋转方向写反）——朝上/朝下的侦测器以及活塞、发射器、木桶等上下朝向方块的虚影不再颠倒。"""
+version = "0.27.49"
+description = """0.27.49：优化投影界面与放置体验——悬浮「投影」按钮可自由拖动并记住位置；调整位置改为虚影固定不跟随移动，新增灵魂出窍面板「吸附准星」、X/Y/Z 微调、旋转/镜像（保留落点）。"""
 
 
 authors = ["NCLR community"]
@@ -12,4 +12,4 @@ wasm_memory_mib = 256
 
 [wasm]
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
-sha512 = "2d596d861308e535a8d849fe7d48f5616fd118d57d2bca004db8f0a9621a3bfb1a1f2d5fd60acb2d2ede72141b4f6b64552f1ce29e84809d7323930d3fa16e89"
+sha512 = "b8565195e193a4bfb25a7265a9eb841d9e655dd66208daa80cb90951db7c82be0609d27af8512acc9e2053bca323c93ed6b2f90e724341270eb4bfae77cb855e"

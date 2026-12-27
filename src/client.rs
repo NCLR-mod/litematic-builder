@@ -61,6 +61,7 @@ pub fn on_client_level_load(dimension: &str) {
         SERVER_HERE.store(false, Ordering::Relaxed);
         *lock(&SPIRIT) = None;
         SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
+        LAYOUT_LOADED.store(false, Ordering::Relaxed);
         // 换世界/换服后把自动功能复位，服务器模式下不会沿用单机开过的自动放置
         if let Some(ui) = lock(&UI).as_mut() {
             ui.auto_place = false;
@@ -78,6 +79,7 @@ pub fn on_client_level_unload(dimension: &str) {
         SERVER_HERE.store(false, Ordering::Relaxed);
         *lock(&SPIRIT) = None;
         SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
+        LAYOUT_LOADED.store(false, Ordering::Relaxed);
         *dim = None;
     }
 }
@@ -421,6 +423,22 @@ struct DragState {
     accum: f32,
 }
 static DRAG: Mutex<Option<DragState>> = Mutex::new(None);
+/// 悬浮「投影」按钮拖动状态
+#[derive(Clone, Copy)]
+struct TabDrag {
+    id: u64,
+    start: [f32; 2],
+    origin: [f32; 2],
+    moved: bool,
+}
+static TAB_DRAG: Mutex<Option<TabDrag>> = Mutex::new(None);
+/// 悬浮「投影」按钮左上角（GUI 像素）；None = 默认左上角
+static TAB_POS: Mutex<Option<[f32; 2]>> = Mutex::new(None);
+/// 界面布局文件是否已读入 / 是否有待写入的改动
+static LAYOUT_LOADED: AtomicBool = AtomicBool::new(false);
+static LAYOUT_DIRTY: AtomicBool = AtomicBool::new(false);
+/// 旋转/镜像重载时保留落点：记录旧落点与旧尺寸（重载完成时按中心对齐换算新落点）
+static PRESERVE_ORIGIN: Mutex<Option<([i32; 3], [i32; 3])>> = Mutex::new(None);
 
 pub fn on_mat_list(list: crate::bridge::MatList) {
     *lock(&MAT_LIST) = Some(list);
@@ -461,11 +479,10 @@ static STEP: Mutex<i32> = Mutex::new(1);
 static ROT: Mutex<u8> = Mutex::new(0);
 static MIRROR: Mutex<bool> = Mutex::new(false);
 
-/// 位置调整「灵魂出窍」：记住进入前落点（取消时还原）和虚影相对玩家的偏移
+/// 位置调整「灵魂出窍」：记住进入前落点（取消时还原）。虚影本身固定在原地，不随玩家移动
 #[derive(Clone)]
 struct SpiritState {
     saved_origin: [i32; 3],
-    offset: [i32; 3],
 }
 static SPIRIT: Mutex<Option<SpiritState>> = Mutex::new(None);
 /// 刚在文件列表选中蓝图：解析完成后自动进入灵魂出窍调整位置
@@ -768,6 +785,7 @@ pub fn on_server_reply(reply: crate::bridge::Reply) {
 
 /// 只登记「要载入这个文件」，真正的读盘和建解析器放到 tick 里
 fn request_load(name: String) {
+    *lock(&PRESERVE_ORIGIN) = None;
     set_status(format!("准备载入 {name}…"), false);
     *lock(&WANT) = Some(name);
 }
@@ -776,6 +794,7 @@ fn request_load(name: String) {
 fn begin_load(host: &dyn ClientHost, name: &str) {
     if lock(&PARSING).is_some() {
         set_status("上一个投影还在解析，稍等", true);
+        *lock(&PRESERVE_ORIGIN) = None;
         SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
         return;
     }
@@ -814,6 +833,7 @@ fn begin_load(host: &dyn ClientHost, name: &str) {
         Ok(parser) => parser,
         Err(err) => {
             set_status(format!("解析失败：{err}"), true);
+            *lock(&PRESERVE_ORIGIN) = None;
             SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
             return;
         }
@@ -1742,6 +1762,10 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
     if !personal_world(host) {
         return;
     }
+    // 灵魂出窍调整位置期间不自动放方块，避免微调时误放
+    if lock(&SPIRIT).is_some() {
+        return;
+    }
     let ui = lock(&UI).clone().unwrap_or_default();
     if ui.screen != Screen::Closed || !ui.preview || !ui.auto_place {
         return;
@@ -1963,7 +1987,7 @@ fn sync_preview_tick(host: &mut dyn ClientHost) {
 /// 调整位置页面：按住 X/Y/Z 的 −/＋ 按钮超过 0.3 秒后每 4 tick 连续移动，解决长距离只能疯狂点的问题
 fn placement_hold_tick(host: &mut dyn ClientHost, tick_no: u32) {
     let screen = lock(&UI).as_ref().map(|u| u.screen).unwrap_or(Screen::Closed);
-    if screen != Screen::Placement {
+    if screen != Screen::Placement && lock(&SPIRIT).is_none() {
         *lock(&REPEAT_HOLD) = None;
         return;
     }
@@ -1991,6 +2015,18 @@ fn placement_hold_tick(host: &mut dyn ClientHost, tick_no: u32) {
 
 pub fn tick(host: &mut dyn ClientHost) {
     TICK_NO.fetch_add(1, Ordering::Relaxed);
+
+    if !LAYOUT_LOADED.swap(true, Ordering::Relaxed) {
+        load_ui_layout(host);
+    }
+    if LAYOUT_DIRTY.swap(false, Ordering::Relaxed)
+        && let Some(p) = *lock(&TAB_POS)
+        && let Ok(path) = ConfigPath::new(LAYOUT_FILE)
+    {
+        let _ = host
+            .data_files()
+            .write(&path, format!("tab={:.1},{:.1}\n", p[0], p[1]).as_bytes());
+    }
 
     let tick_no = TICK_NO.load(Ordering::Relaxed);
     // 自动卸载回执：先退出可能残留的灵魂出窍，再确认服务端清理活动投影
@@ -2043,6 +2079,7 @@ pub fn tick(host: &mut dyn ClientHost) {
         Ok(done) => done,
         Err(err) => {
             set_status(format!("解析失败：{err}"), true);
+            *lock(&PRESERVE_ORIGIN) = None;
             SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
             return;
         }
@@ -2061,6 +2098,7 @@ pub fn tick(host: &mut dyn ClientHost) {
     let structure = crate::litematic::transform(structure, rot, mirror);
     *lock(&VERIFY) = None;
     let model = build_model(&name, structure, dropped > 0);
+    let preserved_origin = lock(&PRESERVE_ORIGIN).take();
     if dropped > 0 {
         set_status("预览已简化（投影太大）", false);
     } else {
@@ -2081,9 +2119,14 @@ pub fn tick(host: &mut dyn ClientHost) {
         }
     }
     let model = Arc::new(model);
-    // 重进存档恢复上次落点；新投影默认放在玩家身前
+    // 重进存档或旋转换算重载时保留落点（按底面积中心对齐）；新投影默认放在玩家身前
     *lock(&ORIGIN) = if let Some(r) = restored {
         Some(r.origin)
+    } else if let Some((old_origin, old_size)) = preserved_origin {
+        let mut adjusted = old_origin;
+        adjusted[0] += (old_size[0] - model.size[0]) / 2;
+        adjusted[2] += (old_size[2] - model.size[2]) / 2;
+        Some(adjusted)
     } else {
         front_origin(host, &model)
     };
@@ -2170,50 +2213,32 @@ fn current_origin(host: &dyn ClientHost, model: &Model) -> Option<[i32; 3]> {
     Some(origin)
 }
 
-/// 灵魂出窍状态下的每 tick 更新：虚影跟着玩家（灵魂）的位置平移/升降。
-fn spirit_tick(host: &dyn ClientHost) {
-    let Some(offset) = lock(&SPIRIT).as_ref().map(|s| s.offset) else {
-        return;
-    };
-    if lock(&MODEL).is_none() {
+/// 灵魂出窍状态下的每 tick 更新：虚影固定在原地，玩家可以飞着绕它检查，不再跟着玩家滑动。
+fn spirit_tick(_host: &dyn ClientHost) {
+    if lock(&SPIRIT).is_some() && lock(&MODEL).is_none() {
         *lock(&SPIRIT) = None;
-        return;
-    }
-    let Some(pos) = host.local_player().and_then(|p| p.entity().position(host)) else {
-        return;
-    };
-    let block = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
-    let next = [block[0] + offset[0], block[1] + offset[1], block[2] + offset[2]];
-    if *lock(&ORIGIN) != Some(next) {
-        *lock(&ORIGIN) = Some(next);
     }
 }
 
-/// 进入调整位置：记录当前落点相对玩家的偏移，请求服务端把玩家切到旁观（灵魂出窍）。
+/// 进入调整位置：虚影留在当前落点不动，请求服务端把玩家切到旁观（灵魂出窍）自由飞行观察。
 fn start_spirit(host: &mut dyn ClientHost) -> bool {
     let Some(model) = lock(&MODEL).clone() else {
         set_status("先加载蓝图，再调整位置", true);
         return false;
     };
     let Some(origin) = current_origin(host, &model) else {
-        set_status("取不到玩家位置或落点，无法进入灵魂出窍", true);
+        set_status("取不到落点，无法进入灵魂出窍", true);
         return false;
     };
-    let Some(pos) = host.local_player().and_then(|p| p.entity().position(host)) else {
-        set_status("取不到玩家位置，无法进入灵魂出窍", true);
-        return false;
-    };
-    let block = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
-    let offset = [origin[0] - block[0], origin[1] - block[1], origin[2] - block[2]];
     let req = crate::bridge::Request { action: 20, ..Default::default() };
     if !crate::bridge::send(host, &req) {
         set_status("没有连到同版本服务端：灵魂出窍调整位置需要单机/服务器也装本模组", true);
         return false;
     }
-    *lock(&SPIRIT) = Some(SpiritState { saved_origin: origin, offset });
+    *lock(&SPIRIT) = Some(SpiritState { saved_origin: origin });
     *lock(&PRESS) = None;
     set_screen(Screen::Closed);
-    set_status("灵魂出窍调整位置：移动键平移、飞行上/下改高度，右侧点「确认位置」", false);
+    set_status("已进入调整位置：虚影固定在原地，飞过去对准目标点「吸附准星」，再用 X/Y/Z 微调，满意后点「确认位置」", false);
     true
 }
 
@@ -2999,6 +3024,33 @@ fn draw_ghost_strip(
     draw.text(&shown, [x + MARGIN + icon_w, y + 4.0], 0xFFFFFFFF, true);
 }
 
+const LAYOUT_FILE: &str = "ui_layout.txt";
+
+/// 读取拖动保存的悬浮按钮位置（存在模组数据目录的 ui_layout.txt）
+fn load_ui_layout(host: &dyn ClientHost) {
+    let Ok(path) = ConfigPath::new(LAYOUT_FILE) else { return };
+    let Ok(bytes) = host.data_files().read(&path) else { return };
+    let Ok(text) = std::str::from_utf8(&bytes) else { return };
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("tab=") else { continue };
+        let mut parts = rest.split(',');
+        let (Some(xs), Some(ys)) = (parts.next(), parts.next()) else { continue };
+        if let (Ok(x), Ok(y)) = (xs.trim().parse::<f32>(), ys.trim().parse::<f32>()) {
+            *lock(&TAB_POS) = Some([x, y]);
+        }
+    }
+}
+
+/// 悬浮「投影」按钮左上角：拖过就用拖到的位置（夹在屏幕内），没拖过用默认位置
+fn tab_origin(width: f32, height: f32) -> [f32; 2] {
+    let mut pos = lock(&TAB_POS);
+    let saved = pos.unwrap_or([MARGIN, MARGIN]);
+    let x = saved[0].clamp(0.0, (width - TAB_W).max(0.0));
+    let y = saved[1].clamp(0.0, (height - TAB_H).max(0.0));
+    *pos = Some([x, y]);
+    [x, y]
+}
+
 /// 绘制入口：关闭时左上角一个「投影」按钮；打开后是仿 Litematica 的全屏主菜单
 fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext) {
     let [width, height] = draw.size();
@@ -3018,7 +3070,8 @@ fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext) {
             *lock(&HITS) = hits;
             return;
         }
-        let rect = [MARGIN, MARGIN, TAB_W, TAB_H];
+        let tp = tab_origin(width, height);
+        let rect = [tp[0], tp[1], TAB_W, TAB_H];
         let mut hits = vec![(Target::Tab, rect)];
         let _ = draw.widget_button(rect, &Text::literal("投影"), true, hover(rect));
         // 保存选点进行中：在旁边挂一个「记②/记③」快选按钮，对准后一下点完，不用开菜单
@@ -3035,11 +3088,23 @@ fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext) {
         };
         let mut area = rect;
         if (2..=3).contains(&next) {
-            let mark = [MARGIN + TAB_W + 4.0, MARGIN, TAB_W, TAB_H];
+            // 跟随主按钮：优先放右侧，贴右边界时放到正下方
+            let mut mx = tp[0] + TAB_W + 4.0;
+            let mut my = tp[1];
+            if mx + TAB_W > width - 2.0 {
+                mx = tp[0];
+                my = tp[1] + TAB_H + 4.0;
+            }
+            my = my.clamp(0.0, (height - TAB_H).max(0.0));
+            let mark = [mx, my, TAB_W, TAB_H];
             let label = if next == 2 { "记②" } else { "记③" };
             let _ = draw.widget_button(mark, &Text::literal(label), true, hover(mark));
             hits.push((Target::SavePoint(next), mark));
-            area = [MARGIN, MARGIN, TAB_W * 2.0 + 4.0, TAB_H];
+            let x0 = rect[0].min(mark[0]);
+            let y0 = rect[1].min(mark[1]);
+            let x1 = (rect[0] + rect[2]).max(mark[0] + mark[2]);
+            let y1 = (rect[1] + rect[3]).max(mark[1] + mark[3]);
+            area = [x0, y0, x1 - x0, y1 - y0];
         }
         *lock(&RECT) = area;
         *lock(&HITS) = hits;
@@ -3115,28 +3180,76 @@ fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext) {
     *lock(&HITS) = hits;
 }
 
-/// 灵魂出窍调整时顶部的小面板：实时落点 + 确认 / 取消（不遮挡世界移动）
-fn draw_spirit_overlay(draw: &mut dyn DrawContext, width: f32, height: f32, hits: &mut Vec<(Target, [f32; 4])>) -> [f32; 4] {
-    let panel_w = (width * 0.68).clamp(340.0, 620.0).min(width - 12.0);
-    let x = ((width - panel_w) * 0.5).max(6.0);
-    let y = 8.0_f32.min((height - 42.0).max(0.0));
-    let h = 38.0;
+/// 灵魂出窍调整时顶部的小面板：虚影固定在原地，玩家飞着对准后用「吸附准星」+ 微调按钮定位。
+fn draw_spirit_overlay(
+    draw: &mut dyn DrawContext,
+    width: f32,
+    height: f32,
+    hits: &mut Vec<(Target, [f32; 4])>,
+) -> [f32; 4] {
+    let panel_w = (width - 12.0).clamp(340.0, 760.0).min((width - 8.0).max(220.0));
+    let x = ((width - panel_w) * 0.5).max(4.0);
+    let y = 5.0_f32.min((height - 60.0).max(0.0));
+    let h = 106.0_f32.min((height - y).max(40.0));
     draw.fill([x, y, panel_w, h], 0xC0100014);
     draw.fill([x, y, panel_w, 1.0], 0xFF7FD4FF);
     draw.fill([x, y + h - 1.0, panel_w, 1.0], 0xFF7FD4FF);
-    draw.text("灵魂出窍调整位置", [x + 8.0, y + 3.0], 0xFFFFFFFF, true);
-    let pos = match *lock(&ORIGIN) {
-        Some(o) => format!("落点 X {} Y {} Z {} · 移动键平移 · 飞行上/下改高度", o[0], o[1], o[2]),
-        None => "移动键平移 · 飞行上/下改高度".to_string(),
-    };
-    let fitted = cut(draw, &pos, (panel_w - 196.0).max(80.0));
-    draw.text(&fitted, [x + 8.0, y + 20.0], 0xFF7FD4FF, true);
-    let ok = [x + panel_w - 178.0, y + 8.0, 106.0, 22.0];
-    let cancel = [x + panel_w - 66.0, y + 8.0, 58.0, 22.0];
+    let pad = 6.0;
+    let inner = panel_w - pad * 2.0;
+    // 标题行 + 确认/取消
+    let title = cut(draw, "调整位置 · 虚影已固定（移动不再跟着走）", (inner - 184.0).max(60.0));
+    draw.text(&title, [x + 8.0, y + 4.0], 0xFFFFFFFF, true);
+    let ok = [x + panel_w - 180.0, y + 4.0, 106.0, 21.0];
+    let cancel = [x + panel_w - 70.0, y + 4.0, 62.0, 21.0];
     let _ = draw.widget_button(ok, &Text::literal("确认位置"), true, hover(ok));
     let _ = draw.widget_button(cancel, &Text::literal("取消"), true, hover(cancel));
     hits.push((Target::SpiritConfirm, ok));
     hits.push((Target::SpiritCancel, cancel));
+    // 状态行：落点坐标 + 提示
+    let step = *lock(&STEP);
+    let info = match *lock(&ORIGIN) {
+        Some(o) => format!(
+            "落点 X {} Y {} Z {} · 对准目标点「吸附准星」，再用下方按钮微调",
+            o[0], o[1], o[2]
+        ),
+        None => "对准目标点后点「吸附准星」".to_string(),
+    };
+    let fitted = cut(draw, &info, inner);
+    draw.text(&fitted, [x + 8.0, y + 28.0], 0xFF7FD4FF, true);
+    // 第一排：吸附准星 + X/Y 微调
+    draw_touch_buttons(
+        draw,
+        x + pad,
+        y + 43.0,
+        inner,
+        24.0,
+        &[
+            (Target::Button(Btn::Aim), "吸附准星".to_string()),
+            (Target::Button(Btn::MoveX(-1)), format!("X−{step}")),
+            (Target::Button(Btn::MoveX(1)), format!("X＋{step}")),
+            (Target::Button(Btn::MoveY(-1)), format!("Y−{step}")),
+            (Target::Button(Btn::MoveY(1)), format!("Y＋{step}")),
+        ],
+        hits,
+    );
+    // 第二排：Z 微调 + 步长 / 旋转 / 镜像
+    let rot = *lock(&ROT);
+    let mir = *lock(&MIRROR);
+    draw_touch_buttons(
+        draw,
+        x + pad,
+        y + 71.0,
+        inner,
+        24.0,
+        &[
+            (Target::Button(Btn::MoveZ(-1)), format!("Z−{step}")),
+            (Target::Button(Btn::MoveZ(1)), format!("Z＋{step}")),
+            (Target::Button(Btn::Step), format!("步长:{step}格")),
+            (Target::Button(Btn::Rotate), format!("旋转:{}°", (rot & 3) * 90)),
+            (Target::Button(Btn::Mirror), format!("镜像:{}", if mir { "开" } else { "关" })),
+        ],
+        hits,
+    );
     [x, y, panel_w, h]
 }
 
@@ -4391,6 +4504,44 @@ pub fn touch(host: &mut dyn ClientHost, event: &mut TouchInputEvent) -> Flow {
         .as_ref()
         .is_some_and(|ui| ui.screen != Screen::Closed);
 
+    // 悬浮「投影」按钮拖动中：跟手移动，松手时没动过算点击
+    if lock(&TAB_DRAG).as_ref().is_some_and(|d| d.id == event.id) {
+        match event.phase {
+            1 => {
+                let [sw, sh] = *lock(&SCREEN);
+                let (sw, sh) = if sw > 0.0 && sh > 0.0 {
+                    (sw, sh)
+                } else {
+                    (event.surface[0] as f32, event.surface[1] as f32)
+                };
+                let mut guard = lock(&TAB_DRAG);
+                if let Some(drag) = guard.as_mut() {
+                    let dx = px - drag.start[0];
+                    let dy = py - drag.start[1];
+                    if drag.moved || dx.abs() + dy.abs() > 3.0 {
+                        drag.moved = true;
+                        let nx = (drag.origin[0] + dx).clamp(0.0, (sw - TAB_W).max(0.0));
+                        let ny = (drag.origin[1] + dy).clamp(0.0, (sh - TAB_H).max(0.0));
+                        *lock(&TAB_POS) = Some([nx, ny]);
+                    }
+                }
+                return Flow::Cancel;
+            }
+            2 | 3 => {
+                let drag = lock(&TAB_DRAG).take();
+                if let Some(drag) = drag {
+                    if drag.moved {
+                        LAYOUT_DIRTY.store(true, Ordering::Relaxed);
+                    } else if hit_target(px, py) == Some(Target::Tab) {
+                        act(host, Target::Tab);
+                    }
+                }
+                return Flow::Cancel;
+            }
+            _ => return Flow::Cancel,
+        }
+    }
+
     // 列表拖动中：按手指位移滚动行
     let dragging = lock(&DRAG).is_some_and(|d| d.id == event.id);
     if dragging {
@@ -4456,7 +4607,29 @@ pub fn touch(host: &mut dyn ClientHost, event: &mut TouchInputEvent) -> Flow {
                 return Flow::Continue;
             }
             match hit_target(px, py) {
-                Some(target @ (Target::Tab | Target::SavePoint(_) | Target::SpiritConfirm | Target::SpiritCancel)) => {
+                Some(Target::Tab) => {
+                    let origin = (*lock(&TAB_POS)).unwrap_or([rect[0], rect[1]]);
+                    *lock(&PRESS) = None;
+                    *lock(&TAB_DRAG) = Some(TabDrag {
+                        id: event.id,
+                        start: [px, py],
+                        origin,
+                        moved: false,
+                    });
+                    Flow::Cancel
+                }
+                Some(target @ (Target::SavePoint(_)
+                    | Target::SpiritConfirm
+                    | Target::SpiritCancel
+                    | Target::Button(
+                        Btn::Aim
+                        | Btn::Step
+                        | Btn::Rotate
+                        | Btn::Mirror
+                        | Btn::MoveX(_)
+                        | Btn::MoveY(_)
+                        | Btn::MoveZ(_),
+                    ))) => {
                     *lock(&PRESS) = Some((event.id, target));
                     Flow::Cancel
                 }
@@ -5186,7 +5359,11 @@ fn reapply_transform(host: &mut dyn ClientHost) {
     let label = format!("已设为旋转 {}° {}", (rot & 3) * 90, if mirror { "镜像" } else { "原像" });
     set_status(format!("{label}，正在重载预览…"), false);
     if let Some(model) = lock(&MODEL).clone() {
+        let old_origin = *lock(&ORIGIN);
         request_load(model.name.clone());
+        if let Some(origin) = old_origin {
+            *lock(&PRESERVE_ORIGIN) = Some((origin, model.size));
+        }
     }
     let req = crate::bridge::Request {
         action: 9,
