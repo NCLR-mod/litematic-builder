@@ -3410,7 +3410,10 @@ fn draw_spirit_overlay(
 
 fn screen_title(draw: &mut dyn DrawContext, width: f32, title: &str, back_label: &str, hits: &mut Vec<(Target, [f32; 4])>) {
     draw.text(title, [14.0, 12.0], 0xFFFFFFFF, true);
-    let rect = [width - 108.0, 8.0, 98.0, 22.0];
+    // 所有菜单操作统一放左侧，避开右上角小地图/原生 HUD 触摸区，防止点不到返回/退出
+    let title_w = draw.text_width(title);
+    let bx = (22.0 + title_w).min((width * 0.56 - 98.0).max(14.0)).max(14.0);
+    let rect = [bx, 8.0, 98.0, 22.0];
     let _ = draw.widget_button(rect, &Text::literal(back_label), true, hover(rect));
     hits.push((Target::Back, rect));
 }
@@ -3426,18 +3429,18 @@ fn draw_main(host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, heig
     let col2 = margin_x + btn_w + (width * 0.055).max(22.0);
 
     draw.text(&format!("投影搭建器 v{} 主菜单", env!("CARGO_PKG_VERSION")), [margin_x, 12.0], 0xFFFFFFFF, true);
-    let close_rect = [width - 128.0, 10.0, 118.0, 26.0];
-    let _ = draw.widget_button(close_rect, &Text::literal("退出菜单"), true, hover(close_rect));
-    hits.push((Target::Close, close_rect));
 
+    // 所有可点击功能统一放在左侧一列，右侧只保留不可点击的蓝图摘要，彻底避开右上角小地图触摸区
     let mut y = top;
     let mut push = |draw: &mut dyn DrawContext, rect: [f32; 4], label: &str, target: Target, hits: &mut Vec<(Target, [f32; 4])>| {
         let _ = draw.widget_button(rect, &Text::literal(label), true, hover(rect));
         hits.push((target, rect));
     };
 
-    // 左列上组：蓝图载入 / 调整位置 / 卸载 / 材料
+    // 左列上组：蓝图载入 / 保存 / 调整位置 / 卸载 / 材料
     push(draw, [margin_x, y, btn_w, btn_h], "▣ 加载蓝图", Target::Main(MainBtn::Load), hits);
+    y += btn_h + gap;
+    push(draw, [margin_x, y, btn_w, btn_h], "▣ 保存当前建筑", Target::Main(MainBtn::SaveWorld), hits);
     y += btn_h + gap;
     push(draw, [margin_x, y, btn_w, btn_h], "✥ 调整位置（灵魂出窍）", Target::Main(MainBtn::PlaceList), hits);
     y += btn_h + gap;
@@ -3454,11 +3457,11 @@ fn draw_main(host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, heig
     push(draw, [margin_x, y, btn_w, btn_h], "☰ 分层搭建", Target::Main(MainBtn::Layer), hits);
     y += btn_h + gap;
     push(draw, [margin_x, y, btn_w, btn_h], "⚙ 自动放置", Target::Main(MainBtn::Auto), hits);
+    y += btn_h + gap;
+    push(draw, [margin_x, y, btn_w, btn_h], "退出菜单", Target::Close, hits);
 
-    // 右列（手持自动放置入口已整合进左侧「⚙ 自动放置」页面）
+    // 右侧蓝图摘要（仅显示，不可点击；不再放任何按钮）
     let mut ry = top;
-    push(draw, [col2, ry, btn_w, btn_h], "▣ 保存当前建筑", Target::Main(MainBtn::SaveWorld), hits);
-    ry += btn_h + gap + btn_h * 0.4;
 
     // 右侧蓝图摘要
     let mut summary_lines: Vec<String> = match lock(&MODEL).as_ref() {
