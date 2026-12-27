@@ -25,10 +25,12 @@ const DATA_DIR: &str = "schematics";
 const PARSE_BUDGET: i64 = 100_000;
 /// 一帧最多画多少个面（引擎每视图 4096）
 const MAX_QUADS: usize = 3600;
-/// 预览最多保留多少段方块（约 3.2 MB；超了只画一部分，不 OOM）
-const RUN_CAP: usize = 120_000;
+/// 预览最多保留多少段方块（约 4 MB；超了才会丢段，普通超大型投影不会再截断）
+const RUN_CAP: usize = 500_000;
 /// 带贴图虚影最多画多少个方块实例（引擎每视图 16384，留一点余量）
 const TEXTURED_CAP: usize = 15_500;
+/// 每帧选最近区域时，相机移动超过这个格数（按相机位置除 4 的格子）才重新筛选
+const PREVIEW_SELECT_CELL: f64 = 4.0;
 
 /// 服务端有没有装同一个 mod（收到过它的面板通道就算有）
 static SERVER_HERE: AtomicBool = AtomicBool::new(false);
@@ -109,10 +111,6 @@ struct Model {
     boxes: Vec<GhostBox>,
     /// 调色板每一项对应的原版贴图虚影模型下标（GHOST_MODEL_KEYS）
     palette_models: Vec<Option<u16>>,
-    /// 带贴图虚影采样出的方块列表：(x, y, z, 调色板下标)
-    preview_blocks: Vec<(u16, u16, u16, u16)>,
-    /// 按虚影模型下标分好组的带贴图方块坐标（有序，每帧渲染不再重建 BTreeMap）
-    preview_groups: Vec<(u16, Vec<(u16, u16, u16)>)>,
     /// 全部非空气投影格 (x, y, z, 调色板下标)，用于校验后隐藏已经放好的虚影
     all_blocks: Vec<(u16, u16, u16, u16)>,
     first: usize,
@@ -239,6 +237,22 @@ fn lock<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 static MODEL: Mutex<Option<Arc<Model>>> = Mutex::new(None);
+/// 每次模型被替换/清空时自增，避免缓存把新模型误认成旧模型
+static MODEL_GEN: AtomicU32 = AtomicU32::new(0);
+/// 超大型投影的虚影按「离相机最近」动态筛选：每组坐标按模型下标排好序
+struct PreviewSelect {
+    model_gen: u32,
+    origin: [i32; 3],
+    layer: Option<usize>,
+    cam_cell: [i32; 3],
+    groups: Vec<(u16, Vec<(u16, u16, u16)>)>,
+    shown: usize,
+    available: u64,
+    complete: bool,
+}
+static PREVIEW_SELECT: Mutex<Option<PreviewSelect>> = Mutex::new(None);
+/// 最近一次虚影覆盖统计（已显示格数, 可显示格数）
+static PREVIEW_STAT: Mutex<(usize, u64)> = Mutex::new((0, 0));
 /// 重进存档时服务端发来的上次投影恢复信息
 #[derive(Clone)]
 struct RestoreInfo {
@@ -736,6 +750,7 @@ fn set_status(text: impl Into<String>, bad: bool) {
 /// 清掉客户端当前投影的本地虚影/落点/材料与进度缓存（卸载或完工自动卸载共用）
 fn clear_local_blueprint() {
     *lock(&MODEL) = None;
+    MODEL_GEN.fetch_add(1, Ordering::Relaxed);
     *lock(&ORIGIN) = None;
     *lock(&MAT_LIST) = None;
     *lock(&STEP) = 1;
@@ -1197,50 +1212,19 @@ fn build_model(name: &str, structure: crate::litematic::Structure, simplified: b
         layers.push(kept);
     }
     let boxes = build_boxes(&layers);
-    // 带贴图虚影最多实例化 TEXTURED_CAP 个方块；大投影按固定步长均匀抽样，保持整体轮廓
-    let stride = if total == 0 {
-        1
-    } else {
-        (total as usize).div_ceil(TEXTURED_CAP).max(1) as u64
-    };
-    let mut preview_blocks: Vec<(u16, u16, u16, u16)> =
-        Vec::with_capacity(TEXTURED_CAP.min(total as usize));
+    // 全部非空气投影格 (x, y, z, 调色板下标)，用于校验/放置查询（上限 30 万格）；
+    // 虚影渲染改为按相机位置从 model.layers 动态选最近区域，不再全图隔格抽稀。
     let mut all_blocks: Vec<(u16, u16, u16, u16)> = Vec::with_capacity((total as usize).min(300_000));
-    let mut seen = 0u64;
     'blocks: for (y, layer) in layers.iter().enumerate() {
         for run in layer {
-            let len = u64::from(run.len);
-            let end = seen + len;
-            if all_blocks.len() < 300_000 {
-                for dx in 0..run.len {
-                    if all_blocks.len() >= 300_000 { break; }
-                    all_blocks.push((run.x + dx, y as u16, run.z, run.block));
-                }
-            }
-            let mut index = seen.div_ceil(stride) * stride;
-            while index < end {
-                preview_blocks.push((
-                    run.x + (index - seen) as u16,
-                    y as u16,
-                    run.z,
-                    run.block,
-                ));
-                if preview_blocks.len() >= TEXTURED_CAP {
+            for dx in 0..run.len {
+                if all_blocks.len() >= 300_000 {
                     break 'blocks;
                 }
-                index += stride;
+                all_blocks.push((run.x + dx, y as u16, run.z, run.block));
             }
-            seen = end;
         }
     }
-    // 预分组：按虚影模型下标把带贴图方块排好序，每帧渲染直接按组取，不再重建 BTreeMap
-    let mut grouped: BTreeMap<u16, Vec<(u16, u16, u16)>> = BTreeMap::new();
-    for &(x, y, z, block) in &preview_blocks {
-        if let Some(Some(index)) = palette_models.get(block as usize).copied() {
-            grouped.entry(index).or_default().push((x, y, z));
-        }
-    }
-    let preview_groups: Vec<(u16, Vec<(u16, u16, u16)>)> = grouped.into_iter().collect();
     let first = layers.iter().position(|layer| !layer.is_empty()).unwrap_or(0);
     let last = layers
         .iter()
@@ -1259,8 +1243,6 @@ fn build_model(name: &str, structure: crate::litematic::Structure, simplified: b
         colors,
         boxes,
         palette_models,
-        preview_blocks,
-        preview_groups,
         all_blocks,
         first,
         last,
@@ -2132,6 +2114,8 @@ pub fn tick(host: &mut dyn ClientHost) {
     };
     *lock(&STEP) = 1;
     *lock(&MODEL) = Some(model);
+    MODEL_GEN.fetch_add(1, Ordering::Relaxed);
+    *lock(&PREVIEW_SELECT) = None;
     *lock(&PALETTE_STATES) = None;
     *lock(&PALETTE_ITEMS) = None;
     *lock(&AUTO_PENDING) = Vec::new();
@@ -2298,6 +2282,147 @@ fn ghost_instance(at: [f64; 3], tint: u32) -> ModelInstance {
     )
 }
 
+/// 超大型投影虚影：按离相机最近的方块动态填满 TEXTURED_CAP 预算
+fn ensure_preview_selection(model: &Model, origin: [i32; 3], camera: [f64; 3], layer: Option<usize>) {
+    let model_gen = MODEL_GEN.load(Ordering::Relaxed);
+    let cam_cell = [
+        (camera[0] / PREVIEW_SELECT_CELL).floor() as i32,
+        (camera[1] / PREVIEW_SELECT_CELL).floor() as i32,
+        (camera[2] / PREVIEW_SELECT_CELL).floor() as i32,
+    ];
+    let mut guard = lock(&PREVIEW_SELECT);
+    if let Some(sel) = guard.as_ref()
+        && sel.model_gen == model_gen
+        && sel.origin == origin
+        && sel.layer == layer
+        && (sel.complete || sel.cam_cell == cam_cell)
+    {
+        *lock(&PREVIEW_STAT) = (sel.shown, sel.available);
+        return;
+    }
+    let sel = compute_preview_selection(model, origin, camera, layer, model_gen, cam_cell);
+    *lock(&PREVIEW_STAT) = (sel.shown, sel.available);
+    *guard = Some(sel);
+}
+
+fn compute_preview_selection(
+    model: &Model,
+    origin: [i32; 3],
+    camera: [f64; 3],
+    layer: Option<usize>,
+    model_gen: u32,
+    cam_cell: [i32; 3],
+) -> PreviewSelect {
+    // 收集所有带贴图虚影的段；超过预算时按「段到相机的最近距离」排序，优先选离相机的方块
+    let mut runs: Vec<(f32, u32, u32)> = Vec::new();
+    let mut available: u64 = 0;
+    for (yi, layer_runs) in model.layers.iter().enumerate() {
+        if layer.is_some_and(|ly| ly != yi) {
+            continue;
+        }
+        let by0 = origin[1] as f64 + yi as f64;
+        let by1 = by0 + 1.0;
+        for (ri, run) in layer_runs.iter().enumerate() {
+            if model
+                .palette_models
+                .get(run.block as usize)
+                .copied()
+                .flatten()
+                .is_none()
+            {
+                continue;
+            }
+            available += u64::from(run.len);
+            let bx0 = origin[0] as f64 + f64::from(run.x);
+            let bx1 = bx0 + f64::from(run.len);
+            let bz0 = origin[2] as f64 + f64::from(run.z);
+            let bz1 = bz0 + 1.0;
+            let dx = if camera[0] < bx0 {
+                bx0 - camera[0]
+            } else if camera[0] > bx1 {
+                camera[0] - bx1
+            } else {
+                0.0
+            };
+            let dy = if camera[1] < by0 {
+                by0 - camera[1]
+            } else if camera[1] > by1 {
+                camera[1] - by1
+            } else {
+                0.0
+            };
+            let dz = if camera[2] < bz0 {
+                bz0 - camera[2]
+            } else if camera[2] > bz1 {
+                camera[2] - bz1
+            } else {
+                0.0
+            };
+            let d2 = (dx * dx + dy * dy + dz * dz) as f32;
+            runs.push((d2, yi as u32, ri as u32));
+        }
+    }
+    let complete = available <= TEXTURED_CAP as u64;
+    if !complete {
+        runs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    let mut grouped: BTreeMap<u16, Vec<(u16, u16, u16)>> = BTreeMap::new();
+    let mut shown = 0usize;
+    'outer: for (_, yi, ri) in runs {
+        let yi = yi as usize;
+        let ri = ri as usize;
+        let Some(run) = model.layers.get(yi).and_then(|layer_runs| layer_runs.get(ri)) else {
+            continue;
+        };
+        let Some(Some(index)) = model.palette_models.get(run.block as usize).copied() else {
+            continue;
+        };
+        let bucket = grouped.entry(index).or_default();
+        let len = run.len as i32;
+        let cam_dx = (camera[0] - (origin[0] as f64 + f64::from(run.x))).floor() as i32;
+        let center = cam_dx.clamp(0, len - 1);
+        let mut left = center;
+        let mut right = center + 1;
+        let mut emitted = 0i32;
+        let mut take_left = true;
+        while emitted < len {
+            let dx = if take_left && left >= 0 {
+                let v = left;
+                left -= 1;
+                Some(v)
+            } else if right < len {
+                let v = right;
+                right += 1;
+                Some(v)
+            } else if left >= 0 {
+                let v = left;
+                left -= 1;
+                Some(v)
+            } else {
+                None
+            };
+            take_left = !take_left;
+            let Some(dx) = dx else { break };
+            emitted += 1;
+            bucket.push((run.x + dx as u16, yi as u16, run.z));
+            shown += 1;
+            if shown >= TEXTURED_CAP {
+                break 'outer;
+            }
+        }
+    }
+    PreviewSelect {
+        model_gen,
+        origin,
+        layer,
+        cam_cell,
+        groups: grouped.into_iter().collect(),
+        shown,
+        available,
+        complete,
+    }
+}
+
 pub fn submit(host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) {
     let ui = lock(&UI).clone().unwrap_or_default();
     // 保存建筑界面：在世界里画出精确 XYZ 选区边框（即使当前没加载投影也显示）
@@ -2374,10 +2499,6 @@ pub fn submit(host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) 
     };
 
     let mut quads: Vec<WorldQuad> = Vec::new();
-    // 关键：必须用稳定有序的分组，不能用 HashMap。
-    // 半透明虚影不写深度，HashMap 每帧随机种子导致组的绘制顺序每帧都变，
-    // 重叠的半透明面就会一会儿在前一会儿在后，看起来就是整栋建筑持续闪烁。
-    let mut groups: std::collections::BTreeMap<u16, Vec<ModelInstance>> = std::collections::BTreeMap::new();
     let ghost_refs = lock(&GHOST_REFS).clone();
     let depth = WorldDepth::Tested;
     let alpha = match ui.alpha_slot {
@@ -2406,31 +2527,38 @@ pub fn submit(host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) 
             .is_some()
     };
 
-    if ui.whole {
-        // 1) 有原版贴图的方块：按预先分好的组直接画半透明模型实例
-        //    （组顺序固定，不再每帧遍历全表+建 BTreeMap，手机上明显省 CPU）
-        for (index, cells) in &model.preview_groups {
-            let Some(model_ref) = ghost_refs.get(*index as usize).copied().flatten() else {
-                continue;
-            };
-            let mut instances: Vec<ModelInstance> = Vec::with_capacity(cells.len());
-            for &(x, y, z) in cells {
-                if hidden(x, y, z) {
+    // 有原版贴图的方块：引擎每帧实例上限 16384，小投影全部显示；超大型投影按离相机最近
+    // 动态选满 15500 格（不再全图隔格抽稀，移动视角后自动换到新区域），组顺序保持稳定不闪烁。
+    let select_layer = if ui.whole { None } else { Some(layer) };
+    ensure_preview_selection(&model, origin, camera, select_layer);
+    {
+        let select_guard = lock(&PREVIEW_SELECT);
+        if let Some(sel) = select_guard.as_ref() {
+            for (index, cells) in &sel.groups {
+                let Some(model_ref) = ghost_refs.get(*index as usize).copied().flatten() else {
                     continue;
+                };
+                let mut instances: Vec<ModelInstance> = Vec::with_capacity(cells.len());
+                for &(x, y, z) in cells {
+                    if hidden(x, y, z) {
+                        continue;
+                    }
+                    let at = [
+                        origin[0] as f64 + f64::from(x),
+                        origin[1] as f64 + f64::from(y),
+                        origin[2] as f64 + f64::from(z),
+                    ];
+                    instances.push(ghost_instance(at, ghost_tint_for_model(*index, tint)));
                 }
-                let at = [
-                    origin[0] as f64 + f64::from(x),
-                    origin[1] as f64 + f64::from(y),
-                    origin[2] as f64 + f64::from(z),
-                ];
-                instances.push(ghost_instance(at, ghost_tint_for_model(*index, tint)));
-            }
-            if !instances.is_empty() {
-                let _ = event.draw.draw_model_instances(model_ref, &instances);
+                if !instances.is_empty() {
+                    let _ = event.draw.draw_model_instances(model_ref, &instances);
+                }
             }
         }
+    }
 
-        // 2) 没打包贴图的方块：继续用合并柱子近似成彩色半透明方块
+    // 没打包贴图的方块：继续用彩色半透明方块近似
+    if ui.whole {
         let boxes = &model.boxes;
         if !boxes.is_empty() {
             let max_boxes = (MAX_QUADS / 3).max(1);
@@ -2448,90 +2576,59 @@ pub fn submit(host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) 
                     .copied()
                     .unwrap_or(0x80D8FF);
                 // 只画还没放好的格子；整根柱子都放好时完全不画
-                let mut any = false;
                 for dx in 0..ghost.len {
                     for ly in ghost.y0..ghost.y1 {
                         if !hidden(ghost.x + dx, ly, ghost.z) && quads.len() + 3 <= MAX_QUADS {
-                            any = true;
                             let cell = GhostBox { x: ghost.x + dx, z: ghost.z, len: 1, y0: ly, y1: ly + 1, block: ghost.block };
                             push_box(&mut quads, &cell, origin, camera, rgb, alpha, depth);
                         }
                     }
                 }
-                let _ = any;
             }
         }
     } else if let Some(runs) = model.layers.get(layer) {
-        let mut textured = 0usize;
         for run in runs {
-            let index = model
+            if model
                 .palette_models
                 .get(run.block as usize)
                 .copied()
-                .flatten();
-            let textured_ok = index
-                .and_then(|index| ghost_refs.get(index as usize).copied().flatten())
-                .is_some();
-            if textured_ok {
-                let index = index.unwrap_or(0);
-                let bucket = groups.entry(index).or_default();
-                for dx in 0..run.len {
-                    if textured >= TEXTURED_CAP {
-                        break;
+                .flatten()
+                .is_some()
+            {
+                continue;
+            }
+            if quads.len() + 5 > MAX_QUADS {
+                break;
+            }
+            let rgb = model
+                .colors
+                .get(run.block as usize)
+                .copied()
+                .unwrap_or(0x80D8FF);
+            // 逐段只画还没放好的格
+            let mut seg_start: Option<u16> = None;
+            for dx in 0..=run.len {
+                let visible = dx < run.len && !hidden(run.x + dx, layer as u16, run.z);
+                match (visible, seg_start) {
+                    (true, None) => seg_start = Some(dx),
+                    (false, Some(start)) => {
+                        push_run(
+                            &mut quads,
+                            &Run { x: run.x + start, z: run.z, len: dx - start, block: run.block },
+                            origin,
+                            base_y + layer as f64 + 1.0,
+                            rgb,
+                            alpha,
+                            depth,
+                        );
+                        seg_start = None;
                     }
-                    if hidden(run.x + dx, layer as u16, run.z) { continue; }
-                    let at = [
-                        origin[0] as f64 + f64::from(run.x + dx),
-                        base_y + layer as f64,
-                        origin[2] as f64 + f64::from(run.z),
-                    ];
-                    bucket.push(ghost_instance(at, ghost_tint_for_model(index, tint)));
-                    textured += 1;
-                }
-            } else {
-                if quads.len() + 5 > MAX_QUADS {
-                    break;
-                }
-                let rgb = model
-                    .colors
-                    .get(run.block as usize)
-                    .copied()
-                    .unwrap_or(0x80D8FF);
-                // 逐段只画还没放好的格
-                let mut seg_start: Option<u16> = None;
-                for dx in 0..=run.len {
-                    let visible = dx < run.len && !hidden(run.x + dx, layer as u16, run.z);
-                    match (visible, seg_start) {
-                        (true, None) => seg_start = Some(dx),
-                        (false, Some(start)) => {
-                            push_run(
-                                &mut quads,
-                                &Run { x: run.x + start, z: run.z, len: dx - start, block: run.block },
-                                origin,
-                                base_y + layer as f64 + 1.0,
-                                rgb,
-                                alpha,
-                                depth,
-                            );
-                            seg_start = None;
-                        }
-                        _ => {}
-                    }
+                    _ => {}
                 }
             }
         }
     }
 
-    // 先画带原版贴图的半透明方块实例
-    for (index, instances) in groups {
-        if let Some(model_ref) = ghost_refs
-            .get(index as usize)
-            .copied()
-            .flatten()
-        {
-            let _ = event.draw.draw_model_instances(model_ref, &instances);
-        }
-    }
     // 校验结果高亮：缺=红、错=橙、多=蓝，透视绘制的小方块（最多 300 个，避免超预算）
     if let Some(v) = lock(&VERIFY).as_ref() {
         for &(lx, ly, lz, kind) in v.cells.iter().take(300) {
@@ -3384,7 +3481,7 @@ fn draw_main(host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, heig
     ry += btn_h + gap + btn_h * 0.4;
 
     // 右侧蓝图摘要
-    let summary_lines: Vec<String> = match lock(&MODEL).as_ref() {
+    let mut summary_lines: Vec<String> = match lock(&MODEL).as_ref() {
         Some(model) => vec![
             format!("当前蓝图：{}", model.name),
             format!("尺寸 {}×{}×{} · {} 格", model.size[0], model.size[1], model.size[2], model.total),
@@ -3404,6 +3501,15 @@ fn draw_main(host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, heig
         ],
         None => vec!["当前没有加载蓝图".to_string(), "点左侧「加载蓝图」选择 .litematic".to_string()],
     };
+    if ui.preview {
+        let (shown, available) = *lock(&PREVIEW_STAT);
+        if available > 0 && (shown as u64) < available {
+            summary_lines.push(format!(
+                "虚影 {} / {} 格（引擎每帧上限，随视角自动显示最近区域）",
+                shown, available
+            ));
+        }
+    }
     for line in summary_lines {
         let fitted = cut(draw, &line, btn_w + (width * 0.08));
         draw.text(&fitted, [col2 + 2.0, ry], 0xFFA8A8A8, true);

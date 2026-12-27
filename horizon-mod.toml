@@ -1,7 +1,7 @@
 id = "litematic_builder"
 name = "投影搭建器"
-version = "0.27.50"
-description = """0.27.50：调整位置面板移到右侧材料清单位置（竖排：吸附准星/XYZ微调/旋转镜像/步长/确认取消），调整期间自动隐藏材料清单。"""
+version = "0.27.51"
+description = """0.27.51：修复超大型投影虚影方块显示不全——取消全图隔格抽稀，改为按离相机最近动态选满 15500 格（小投影仍全部显示），移动视角自动切换区域；单次解析段上限从 12 万提升到 50 万。"""
 
 
 authors = ["NCLR community"]
@@ -12,4 +12,4 @@ wasm_memory_mib = 256
 
 [wasm]
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
-sha512 = "2d222bc67df2958a172c51c96e6e1364942a2aea31b2dc060cf38a6f136a11bcf2b8ff64b54e0e6a4b43d4fff4381a32f0b1b0922a7f57e411c87c69b4733c39"
+sha512 = "b5e4479214e7a6830133bf61bb514ed7dfed223d290f77f08742eaab357bafe0b75a1868acd096d47318025ebe2f774989254d1d468b24630934270b554696d5"
