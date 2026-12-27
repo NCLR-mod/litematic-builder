@@ -3764,6 +3764,7 @@ pub const GHOST_MODEL_KEYS: &[&str] = &[
     "jungle_trapdoor_open_west",
     "lapis_block",
     "lapis_ore",
+    "lava",
     "light_blue_carpet",
     "light_blue_concrete",
     "light_blue_stained_glass",
@@ -5098,6 +5099,7 @@ pub const GHOST_MODEL_KEYS: &[&str] = &[
     "warped_trapdoor_open_north",
     "warped_trapdoor_open_south",
     "warped_trapdoor_open_west",
+    "water",
     "weathered_copper",
     "weathered_cut_copper",
     "white_carpet",
@@ -5112,6 +5114,4 @@ pub const GHOST_MODEL_KEYS: &[&str] = &[
     "yellow_stained_glass_pane",
     "yellow_terracotta",
     "yellow_wool",
-    "water",
-    "lava",
 ];

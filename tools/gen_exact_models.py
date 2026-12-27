@@ -248,9 +248,11 @@ def rot_y(x, y, z, angle):
 
 
 def rot_x(x, y, z, angle):
-    if angle == 90: return x, 16.0 - z, y
+    # 原版约定：x=90 时模型北面(front)转到下面（如 observer facing=down 用 x:90），
+    # x=270 时转到上面（facing=up 用 x:270）。
+    if angle == 90: return x, z, 16.0 - y
     if angle == 180: return x, 16.0 - y, 16.0 - z
-    if angle == 270: return x, z, 16.0 - y
+    if angle == 270: return x, 16.0 - z, y
     return x, y, z
 
 
@@ -260,9 +262,9 @@ FACE_Y = {
     270: {"north": "west", "west": "south", "south": "east", "east": "north", "up": "up", "down": "down"},
 }
 FACE_X = {
-    90: {"up": "south", "south": "down", "down": "north", "north": "up", "east": "east", "west": "west"},
+    90: {"north": "down", "down": "south", "south": "up", "up": "north", "east": "east", "west": "west"},
     180: {"up": "down", "down": "up", "north": "south", "south": "north", "east": "west", "west": "east"},
-    270: {"up": "north", "north": "down", "down": "south", "south": "up", "east": "west", "west": "east"},
+    270: {"north": "up", "up": "south", "south": "down", "down": "north", "east": "east", "west": "west"},
 }
 
 

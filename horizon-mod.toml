@@ -1,7 +1,7 @@
 id = "litematic_builder"
 name = "投影搭建器"
-version = "0.27.47"
-description = """0.27.47：修复点击一键搭建提示找不到投影——服务端按客户端给的相对路径在数据目录根和 schematics/ 两处查找，列表也改为递归扫描，文件上限统一到 120 MB。"""
+version = "0.27.48"
+description = """0.27.48：修复虚影模型上下朝向翻转（X轴旋转方向写反）——朝上/朝下的侦测器以及活塞、发射器、木桶等上下朝向方块的虚影不再颠倒。"""
 
 
 authors = ["NCLR community"]
@@ -12,4 +12,4 @@ wasm_memory_mib = 256
 
 [wasm]
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
-sha512 = "defbcf7eee572dc4fc89fb57f22e326e65f9ee73a0db2fa57a06bf3ff38093b48db4c1e310babf85b0d5bbc29b208a4543d93697f07574441e329fa9390df61e"
+sha512 = "2d596d861308e535a8d849fe7d48f5616fd118d57d2bca004db8f0a9621a3bfb1a1f2d5fd60acb2d2ede72141b4f6b64552f1ce29e84809d7323930d3fa16e89"
