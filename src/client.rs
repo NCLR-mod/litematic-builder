@@ -44,13 +44,6 @@ pub fn server_here() -> bool {
     SERVER_HERE.load(Ordering::Relaxed)
 }
 
-/// 个人存档（单人集成服务端）模式：功能方块也允许自动放置，不限制自动功能。
-/// 其它情况（远程服务器，包括装/没装本模组的服）只显示虚影，关闭全部自动功能。
-pub fn personal_world(host: &dyn ClientHost) -> bool {
-    host.client_session()
-        .client_server()
-        .is_some_and(|s| s.integrated_local)
-}
 
 /// 当前客户端所在维度；用来区分「同一次连接换维度」和「断开/换服务器」
 static SERVER_DIM: Mutex<Option<String>> = Mutex::new(None);
@@ -274,7 +267,7 @@ static PLACED: Mutex<(Option<PlacedKey>, BTreeSet<(u16, u16, u16)>, usize)> =
     Mutex::new((None, BTreeSet::new(), 0));
 /// 调色板解析缓存：方块状态 / 对应物品（避免每 tick 每格重复字符串转状态）
 static PALETTE_STATES: Mutex<Option<(String, Vec<Option<BlockState>>)>> = Mutex::new(None);
-static PALETTE_ITEMS: Mutex<Option<(String, bool, Vec<Option<ItemKey>>)>> = Mutex::new(None);
+static PALETTE_ITEMS: Mutex<Option<(String, Vec<Option<ItemKey>>)>> = Mutex::new(None);
 /// 刚发给服务端、等世界回写的自动放置格：((局部坐标), 世界坐标, 调色板下标, 发送 tick)
 static AUTO_PENDING: Mutex<Vec<((u16, u16, u16), [i32; 3], u16, u32)>> = Mutex::new(Vec::new());
 
@@ -293,9 +286,8 @@ fn palette_states(host: &dyn ClientHost, model: &Model) -> Vec<Option<BlockState
 }
 
 fn palette_item_list(host: &dyn ClientHost, model: &Model) -> Vec<Option<ItemKey>> {
-    let personal = personal_world(host);
     let mut cache = lock(&PALETTE_ITEMS);
-    let fresh = cache.as_ref().is_some_and(|(name, p, _)| name == &model.name && *p == personal);
+    let fresh = cache.as_ref().is_some_and(|(name, _)| name == &model.name);
     if !fresh {
         let list: Vec<Option<ItemKey>> = model
             .palette
@@ -309,16 +301,13 @@ fn palette_item_list(host: &dyn ClientHost, model: &Model) -> Vec<Option<ItemKey
                     return crate::hud::resolve_key_pub(host, text);
                 }
                 let state = host.block_state_id(text)?;
-                // 服务器模式不提供自动放置；个人存档里功能方块也可照常自动放置
-                if !personal && crate::is_functional_block(host, state) {
-                    return None;
-                }
+                // 服务器和个人存档功能保持一致：功能方块同样支持手持自动放置
                 host.block_item(state.block())
             })
             .collect();
-        *cache = Some((model.name.clone(), personal, list));
+        *cache = Some((model.name.clone(), list));
     }
-    cache.as_ref().map(|(_, _, list)| list.clone()).unwrap_or_default()
+    cache.as_ref().map(|(_, list)| list.clone()).unwrap_or_default()
 }
 
 fn placed_key(model: &Model, origin: [i32; 3]) -> PlacedKey {
@@ -1740,10 +1729,7 @@ fn layer_finished(host: &dyn ClientHost, model: &Model, origin: [i32; 3], layer:
 }
 
 fn auto_place_tick(host: &mut dyn ClientHost) {
-    // 服务器模式：只保留虚影显示，关闭全部自动放置/自动升层
-    if !personal_world(host) {
-        return;
-    }
+    // 服务器和个人存档功能一致：都允许自动放置/自动升层
     // 灵魂出窍调整位置期间不自动放方块，避免微调时误放
     if lock(&SPIRIT).is_some() {
         return;
@@ -3431,7 +3417,7 @@ fn screen_title(draw: &mut dyn DrawContext, width: f32, title: &str, back_label:
 
 /// 主菜单：仿原版 Litematica 的双列大按钮排版
 fn draw_main(host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits: &mut Vec<(Target, [f32; 4])>) {
-    let personal = personal_world(host);
+    let _ = host;
     let margin_x = (width * 0.05).max(16.0);
     let top = (height * 0.17).max(58.0);
     let btn_w = (width * 0.34).clamp(170.0, 300.0);
@@ -3459,21 +3445,15 @@ fn draw_main(host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, heig
     y += btn_h + gap;
     push(draw, [margin_x, y, btn_w, btn_h], "▤ 材料清单（替换/忽略）", Target::Main(MainBtn::Materials), hits);
 
-    // 左列下组：搭建（服务器模式只显示虚影，不显示自动搭建入口）
+    // 左列下组：搭建（服务器与个人存档页面、功能完全一致）
     y += gap + btn_h * 0.7;
-    if personal {
-        push(draw, [margin_x, y, btn_w, btn_h], "★ 一键搭建蓝图", Target::Main(MainBtn::QuickBuild), hits);
-        y += btn_h + gap;
-        push(draw, [margin_x, y, btn_w, btn_h], "📦 扫描箱子一键搭建（16格）", Target::ChestBuild, hits);
-        y += btn_h + gap;
-        push(draw, [margin_x, y, btn_w, btn_h], "☰ 分层搭建", Target::Main(MainBtn::Layer), hits);
-        y += btn_h + gap;
-        push(draw, [margin_x, y, btn_w, btn_h], "⚙ 自动放置", Target::Main(MainBtn::Auto), hits);
-    } else {
-        draw.text("当前：服务器模式（仅显示虚影）", [margin_x, y], 0xFFFFFF80, true);
-        y += 16.0;
-        draw.text("自动搭建 / 自动放置已关闭，请照虚影手动搭建", [margin_x, y], 0xFFA8A8A8, true);
-    }
+    push(draw, [margin_x, y, btn_w, btn_h], "★ 一键搭建蓝图", Target::Main(MainBtn::QuickBuild), hits);
+    y += btn_h + gap;
+    push(draw, [margin_x, y, btn_w, btn_h], "📦 扫描箱子一键搭建（16格）", Target::ChestBuild, hits);
+    y += btn_h + gap;
+    push(draw, [margin_x, y, btn_w, btn_h], "☰ 分层搭建", Target::Main(MainBtn::Layer), hits);
+    y += btn_h + gap;
+    push(draw, [margin_x, y, btn_w, btn_h], "⚙ 自动放置", Target::Main(MainBtn::Auto), hits);
 
     // 右列（手持自动放置入口已整合进左侧「⚙ 自动放置」页面）
     let mut ry = top;
@@ -3493,11 +3473,7 @@ fn draw_main(host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, heig
             ),
             format!("材料 {} 种 · 落点 {}", model.materials.len(),
                 match *lock(&ORIGIN) { Some(o) => format!("X {} Y {} Z {}", o[0], o[1], o[2]), None => "默认身前".to_string() }),
-            if personal {
-                format!("手持自动放置：{}（在「自动放置」里设置）", if ui.auto_place { "已开启" } else { "已关闭" })
-            } else {
-                "模式：服务器（只显示虚影，自动功能已关闭）".to_string()
-            },
+            format!("手持自动放置：{}（在「自动放置」里设置）", if ui.auto_place { "已开启" } else { "已关闭" }),
         ],
         None => vec!["当前没有加载蓝图".to_string(), "点左侧「加载蓝图」选择 .litematic".to_string()],
     };
@@ -3984,26 +3960,24 @@ fn draw_layer(host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, hei
         hits,
     );
     y += 34.0;
-    let personal = personal_world(host);
-    if personal {
-        draw_buttons(
-            draw,
-            x,
-            y,
-            col_w,
-            &[(
-                Target::Button(Btn::AutoLayer),
-                if ui.auto_layer { "自动升层：开（本层完自动搭上层）".to_string() } else { "自动升层：关".to_string() },
-            )],
-            hits,
-        );
-        y += 30.0;
-    }
+    let _ = host;
+    draw_buttons(
+        draw,
+        x,
+        y,
+        col_w,
+        &[(
+            Target::Button(Btn::AutoLayer),
+            if ui.auto_layer { "自动升层：开（本层完自动搭上层）".to_string() } else { "自动升层：关".to_string() },
+        )],
+        hits,
+    );
+    y += 30.0;
     text_line(
         draw,
         if ui.whole {
             "当前显示整栋虚影。切到「单层」后只显示当前这一层，照着铺完这层再翻下一层。"
-        } else if personal && ui.auto_layer {
+        } else if ui.auto_layer {
             "当前只显示这一层；打开自动放置后，本层全部放完会自动翻到下一层继续搭。"
         } else {
             "当前只显示这一层的虚影；铺完这层后点「下一层」继续，整栋轮廓可随时切回。"
@@ -5038,10 +5012,6 @@ fn act(host: &mut dyn ClientHost, target: Target) {
             }
         }
         Target::QuickBuild => {
-            if !personal_world(host) {
-                set_status("服务器模式只显示虚影，自动搭建已关闭", true);
-                return;
-            }
             let Some(model) = lock(&MODEL).clone() else {
                 set_status("先加载蓝图，再点一键搭建", true);
                 return;
@@ -5071,10 +5041,6 @@ fn act(host: &mut dyn ClientHost, target: Target) {
             }
         }
         Target::ChestBuild => {
-            if !personal_world(host) {
-                set_status("服务器模式只显示虚影，自动搭建已关闭", true);
-                return;
-            }
             let Some(model) = lock(&MODEL).clone() else {
                 set_status("先加载或保存一个蓝图，再点扫描箱子一键搭建", true);
                 return;
@@ -5110,10 +5076,6 @@ fn act(host: &mut dyn ClientHost, target: Target) {
             }
         }
         Target::AutoPlaceToggle => {
-            if !personal_world(host) {
-                set_status("服务器模式只显示虚影，自动放置已关闭", true);
-                return;
-            }
             if let Some(ui) = lock(&UI).as_mut() {
                 ui.auto_place = !ui.auto_place;
                 let on = ui.auto_place;
@@ -5124,10 +5086,6 @@ fn act(host: &mut dyn ClientHost, target: Target) {
             }
         }
         Target::AutoStart => {
-            if !personal_world(host) {
-                set_status("服务器模式只显示虚影，自动放置已关闭", true);
-                return;
-            }
             if lock(&MODEL).is_none() {
                 set_status("先加载蓝图再自动放置", true);
                 return;
@@ -5362,20 +5320,8 @@ fn act(host: &mut dyn ClientHost, target: Target) {
                 // 走和一键搭建相同的处理
                 act(host, Target::QuickBuild);
             }
-            MainBtn::Layer => {
-                if personal_world(host) {
-                    set_screen(Screen::Layer);
-                } else {
-                    set_status("服务器模式只显示虚影，分层自动搭建已关闭", true);
-                }
-            }
-            MainBtn::Auto => {
-                if personal_world(host) {
-                    set_screen(Screen::Auto);
-                } else {
-                    set_status("服务器模式只显示虚影，自动放置已关闭", true);
-                }
-            }
+            MainBtn::Layer => set_screen(Screen::Layer),
+            MainBtn::Auto => set_screen(Screen::Auto),
             MainBtn::SaveWorld => {
                 // 已确认的点保留：可以返回世界移动位置，再回来接着确认下一个点
                 let (confirmed, bounds) = {
@@ -5433,10 +5379,6 @@ fn act(host: &mut dyn ClientHost, target: Target) {
             Btn::Prev => step_layer(-1),
             Btn::Next => step_layer(1),
             Btn::AutoLayer => {
-                if !personal_world(host) {
-                    set_status("服务器模式只显示虚影，自动升层已关闭", true);
-                    return;
-                }
                 if let Some(ui) = lock(&UI).as_mut() {
                     ui.auto_layer = !ui.auto_layer;
                     let on = ui.auto_layer;
