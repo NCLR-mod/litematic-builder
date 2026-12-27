@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use mod_api::prelude::*;
 use mod_api::{
-    BlockState, Camera, ClientHost, ClientTickPostEvent, Hand, HostBlockStates, ItemKey, ConfigPath, ConfigEntryKind, ConfigFiles, DrawContext, Flow, GuiLayer, GuiLayerDrawEvent,
-    GuiLayerPlacement, GuiRenderPostEvent, MouseScrollingEvent, RegisterGuiLayersEvent, SubmitCustomGeometryEvent, Text,
+    BlockState, Camera, CameraPoseEvent, CameraType, CameraTypeCycleEvent, ClientHost, ClientTickPostEvent, EntityRef, Hand, LevelRef, HostBlockStates, InteractionKeyMappingTriggeredEvent, ItemKey, ConfigPath, ConfigEntryKind, ConfigFiles, DrawContext, Flow, GuiLayer, GuiLayerDrawEvent,
+    GuiLayerPlacement, GuiRenderPostEvent, MouseScrollingEvent, MovementInputEvent, RegisterGuiLayersEvent, SubmitCustomGeometryEvent, Text,
     ModelInstance, ModelRef, TouchInputEvent, WorldDepth, WorldLine, WorldQuad,
     LightCoords, Overlay, SoundPlay, SoundSource,
 };
@@ -50,11 +50,11 @@ static SERVER_DIM: Mutex<Option<String>> = Mutex::new(None);
 
 /// 客户端进入新世界/新服务器：从标题/断开后加入时清掉上一局的「服务端已装模组」标记，
 /// 否则单机玩过再进远程原版服会继续走服务端通道，自动放置发包回退永远不触发。
-pub fn on_client_level_load(dimension: &str) {
+pub fn on_client_level_load(host: &dyn ClientHost, dimension: &str) {
     let mut dim = lock_server_dim();
     if dim.is_none() {
         SERVER_HERE.store(false, Ordering::Relaxed);
-        *lock(&SPIRIT) = None;
+        release_spirit_on_level_change(host);
         SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
         LAYOUT_LOADED.store(false, Ordering::Relaxed);
         // 换世界/换服后把自动功能复位，服务器模式下不会沿用单机开过的自动放置
@@ -68,11 +68,11 @@ pub fn on_client_level_load(dimension: &str) {
 }
 
 /// 离开世界/服务器时清掉标记；同一次连接换维度时旧维度卸载不清。
-pub fn on_client_level_unload(dimension: &str) {
+pub fn on_client_level_unload(host: &dyn ClientHost, dimension: &str) {
     let mut dim = lock_server_dim();
     if dim.as_deref() == Some(dimension) {
         SERVER_HERE.store(false, Ordering::Relaxed);
-        *lock(&SPIRIT) = None;
+        release_spirit_on_level_change(host);
         SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
         LAYOUT_LOADED.store(false, Ordering::Relaxed);
         *dim = None;
@@ -482,10 +482,19 @@ static STEP: Mutex<i32> = Mutex::new(1);
 static ROT: Mutex<u8> = Mutex::new(0);
 static MIRROR: Mutex<bool> = Mutex::new(false);
 
-/// 位置调整「灵魂出窍」：记住进入前落点（取消时还原）。虚影本身固定在原地，不随玩家移动
-#[derive(Clone)]
+/// 位置调整「灵魂出窍」：纯客户端自由相机（服务器原版也能用，不改玩家游戏模式）。
+/// 玩家身体留在原地不动，镜头从眼睛上方出发自由飞行；确认/取消时归还镜头。
 struct SpiritState {
     saved_origin: [i32; 3],
+    body: EntityRef,
+    level: LevelRef,
+    body_position: [f64; 3],
+    previous: [f64; 3],
+    current: [f64; 3],
+    input: [f32; 3],
+    sprint: bool,
+    old_camera_type: CameraType,
+    old_rotation: [f32; 2],
 }
 static SPIRIT: Mutex<Option<SpiritState>> = Mutex::new(None);
 /// 刚在文件列表选中蓝图：解析完成后自动进入灵魂出窍调整位置
@@ -755,7 +764,7 @@ fn clear_local_blueprint() {
 pub fn on_server_reply(reply: crate::bridge::Reply) {
     // 整栋一键搭建完成：服务端已自动卸载投影，这里清掉客户端虚影并回执
     if reply.action == 22 && !reply.bad {
-        let had_spirit = lock(&SPIRIT).take().is_some();
+        let had_spirit = lock(&SPIRIT).is_some();
         clear_local_blueprint();
         AUTO_UNLOAD_HAD_SPIRIT.store(had_spirit, Ordering::Relaxed);
         AUTO_UNLOAD_ACK.store(true, Ordering::Relaxed);
@@ -1997,10 +2006,9 @@ pub fn tick(host: &mut dyn ClientHost) {
     }
 
     let tick_no = TICK_NO.load(Ordering::Relaxed);
-    // 自动卸载回执：先退出可能残留的灵魂出窍，再确认服务端清理活动投影
+    // 自动卸载回执：先本地退出灵魂出窍并恢复镜头，再确认服务端清理活动投影
     if AUTO_UNLOAD_HAD_SPIRIT.swap(false, Ordering::Relaxed) {
-        let req = crate::bridge::Request { action: 21, ..Default::default() };
-        let _ = crate::bridge::send(host, &req);
+        let _ = leave_spirit_camera(host, true);
     }
     if AUTO_UNLOAD_ACK.swap(false, Ordering::Relaxed) {
         let req = crate::bridge::Request { action: 22, ..Default::default() };
@@ -2183,14 +2191,120 @@ fn current_origin(host: &dyn ClientHost, model: &Model) -> Option<[i32; 3]> {
     Some(origin)
 }
 
-/// 灵魂出窍状态下的每 tick 更新：虚影固定在原地，玩家可以飞着绕它检查，不再跟着玩家滑动。
-fn spirit_tick(_host: &dyn ClientHost) {
-    if lock(&SPIRIT).is_some() && lock(&MODEL).is_none() {
-        *lock(&SPIRIT) = None;
+/// 灵魂出窍相机参数：与参考「灵魂出窍」模组一致的无碰撞原版创造飞行手感。
+const SOUL_SPEED_MULTIPLIER: f64 = 1.5;
+const SPAWN_ABOVE_EYES: f64 = 1.0;
+const CREATIVE_FLYING_ACCELERATION: f64 = 0.05;
+const CREATIVE_HORIZONTAL_SPEED: f64 = CREATIVE_FLYING_ACCELERATION * 0.98 / (1.0 - 0.91);
+const CREATIVE_VERTICAL_SPEED: f64 = CREATIVE_FLYING_ACCELERATION * 3.0 / (1.0 - 0.60);
+
+fn distance_sq(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a.into_iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum()
+}
+
+/// 退出灵魂出窍：恢复进入前的相机类型（可选恢复朝向），并清掉状态。
+fn leave_spirit_camera(host: &mut dyn ClientHost, restore_rotation: bool) -> Option<SpiritState> {
+    let spirit = lock(&SPIRIT).take()?;
+    host.set_camera_type(spirit.old_camera_type);
+    if restore_rotation
+        && host.local_player().is_some_and(|player| player.entity() == spirit.body)
+    {
+        let [yaw, pitch] = spirit.old_rotation;
+        let _ = host.set_local_rotation(yaw, pitch);
+    }
+    Some(spirit)
+}
+
+/// 离开世界/换服时仅把相机类型还回去，不碰已失效的实体句柄。
+fn release_spirit_on_level_change(host: &dyn ClientHost) {
+    if let Some(spirit) = lock(&SPIRIT).take() {
+        host.set_camera_type(spirit.old_camera_type);
     }
 }
 
-/// 进入调整位置：虚影留在当前落点不动，请求服务端把玩家切到旁观（灵魂出窍）自由飞行观察。
+/// 灵魂出窍每 tick：用移动输入推进自由相机（不碰撞、不改玩家位置）。
+fn spirit_tick(host: &mut dyn ClientHost) {
+    if lock(&SPIRIT).is_none() {
+        return;
+    }
+    if lock(&MODEL).is_none() {
+        let _ = leave_spirit_camera(host, false);
+        return;
+    }
+    let Some(session) = lock(&SPIRIT).as_ref().map(|spirit| {
+        (
+            spirit.body,
+            spirit.level,
+            spirit.body_position,
+            spirit.current,
+            spirit.input,
+            spirit.sprint,
+        )
+    }) else {
+        return;
+    };
+    let (body, level, body_position, current, input, sprint) = session;
+
+    let body_valid = host.local_player().is_some_and(|player| {
+        player.entity() == body && player.level(host) == Some(level)
+    });
+    let moved = body.position(host).is_none_or(|position| {
+        !position.into_iter().all(f64::is_finite)
+            || distance_sq(position, body_position) > 0.75 * 0.75
+    });
+    if !body_valid
+        || moved
+        || body.vehicle(host).is_some()
+        || host.camera_entity().is_some_and(|view| view != body)
+    {
+        let _ = leave_spirit_camera(host, body_valid);
+        return;
+    }
+
+    // 取走本 tick 输入并清零，避免松手后还继续滑行
+    {
+        let mut guard = lock(&SPIRIT);
+        let Some(spirit) = guard.as_mut() else { return };
+        spirit.input = [0.0; 3];
+        spirit.sprint = false;
+    }
+
+    let [side, vertical, forward] = input.map(f64::from);
+    let length = side.hypot(vertical).hypot(forward);
+    let candidate = if length > f64::EPSILON && length.is_finite() {
+        if let Some([yaw, _]) = body.rotation(host).filter(|r| r[0].is_finite()) {
+            let (sin_yaw, cos_yaw) = f64::from(yaw).to_radians().sin_cos();
+            let sprint_multiplier = if sprint { 2.0 } else { 1.0 };
+            let horizontal_speed =
+                CREATIVE_HORIZONTAL_SPEED * sprint_multiplier / side.hypot(forward).max(1.0);
+            let step = [
+                (side * cos_yaw - forward * sin_yaw) * horizontal_speed,
+                vertical * CREATIVE_VERTICAL_SPEED,
+                (side * sin_yaw + forward * cos_yaw) * horizontal_speed,
+            ];
+            let candidate = std::array::from_fn(|axis| {
+                current[axis] + step[axis] * SOUL_SPEED_MULTIPLIER
+            });
+            if candidate.into_iter().all(f64::is_finite) {
+                Some(candidate)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let next = candidate.unwrap_or(current);
+    let mut guard = lock(&SPIRIT);
+    if let Some(spirit) = guard.as_mut() {
+        spirit.previous = current;
+        spirit.current = next;
+    }
+}
+
+/// 进入调整位置：纯客户端灵魂出窍，从眼睛上方起飞，不改游戏模式、任何服务器都能用。
 fn start_spirit(host: &mut dyn ClientHost) -> bool {
     let Some(model) = lock(&MODEL).clone() else {
         set_status("先加载蓝图，再调整位置", true);
@@ -2200,43 +2314,124 @@ fn start_spirit(host: &mut dyn ClientHost) -> bool {
         set_status("取不到落点，无法进入灵魂出窍", true);
         return false;
     };
-    let req = crate::bridge::Request { action: 20, ..Default::default() };
-    if !crate::bridge::send(host, &req) {
-        set_status("没有连到同版本服务端：灵魂出窍调整位置需要单机/服务器也装本模组", true);
+    let Some(player) = host.local_player() else {
+        set_status("找不到本地玩家，无法进入灵魂出窍", true);
+        return false;
+    };
+    let body = player.entity();
+    let Some(level) = player.level(host) else {
+        set_status("取不到当前世界，无法进入灵魂出窍", true);
+        return false;
+    };
+    let (Some(body_position), Some(eye), Some(rotation)) =
+        (body.position(host), body.eye_position(host), body.rotation(host))
+    else {
+        set_status("取不到玩家位置或朝向，无法进入灵魂出窍", true);
+        return false;
+    };
+    if !body_position.into_iter().chain(eye).all(f64::is_finite)
+        || !rotation.into_iter().all(f32::is_finite)
+    {
+        set_status("玩家位置无效，无法进入灵魂出窍", true);
         return false;
     }
-    *lock(&SPIRIT) = Some(SpiritState { saved_origin: origin });
+    if body.vehicle(host).is_some() || host.camera_entity().is_some_and(|view| view != body) {
+        set_status("骑乘或特殊镜头状态下无法进入灵魂出窍", true);
+        return false;
+    }
+
+    let spawn = [eye[0], eye[1] + SPAWN_ABOVE_EYES, eye[2]];
+    let old_camera_type = host.camera_type();
+    *lock(&SPIRIT) = Some(SpiritState {
+        saved_origin: origin,
+        body,
+        level,
+        body_position,
+        previous: spawn,
+        current: spawn,
+        input: [0.0; 3],
+        sprint: false,
+        old_camera_type,
+        old_rotation: rotation,
+    });
+    host.set_camera_type(CameraType::ThirdPersonBack);
     *lock(&PRESS) = None;
     set_screen(Screen::Closed);
-    set_status("已进入调整位置：虚影固定在原地，飞过去对准目标点「吸附准星」，再用 X/Y/Z 微调，满意后点「确认位置」", false);
+    set_status("已进入灵魂出窍：用摇杆/WASD 平移、跳跃/潜行键上下飞、转动视角对准，调整完点「确认位置」", false);
     true
 }
 
-/// 确认 / 取消调整：退出灵魂出窍，让服务端恢复原游戏模式并回到身体位置。
+/// 确认 / 取消调整：退出灵魂出窍并恢复原来的镜头与朝向。
 fn finish_spirit(host: &mut dyn ClientHost, confirm: bool) {
-    let Some(spirit) = lock(&SPIRIT).take() else {
+    let Some(spirit) = leave_spirit_camera(host, true) else {
         return;
     };
     if !confirm {
         *lock(&ORIGIN) = Some(spirit.saved_origin);
     }
-    let req = crate::bridge::Request { action: 21, ..Default::default() };
-    let sent = crate::bridge::send(host, &req);
     *lock(&LAST_SYNC) = None;
     sync_preview_tick(host);
-    if sent {
-        set_status(
-            if confirm {
-                "已确认投影位置；还需要调整可打开菜单点「调整位置」"
-            } else {
-                "已取消位置调整，落点已还原"
-            },
-            false,
-        );
-    } else {
-        set_status("已退出灵魂出窍；网络发送失败，如仍是旁观模式请手动切回", true);
-    }
+    set_status(
+        if confirm {
+            "已确认投影位置；还需要调整可打开菜单点「调整位置」"
+        } else {
+            "已取消位置调整，落点已还原"
+        },
+        false,
+    );
     *lock(&PRESS) = None;
+}
+
+/// 灵魂出窍期间接管移动输入：喂给自由相机，本体原地不动。
+pub fn movement_input(_host: &dyn ClientHost, event: &mut MovementInputEvent) {
+    if lock(&SPIRIT).is_none() {
+        return;
+    }
+    let vertical = i32::from(event.jump) - i32::from(event.sneak);
+    {
+        let mut guard = lock(&SPIRIT);
+        if let Some(spirit) = guard.as_mut() {
+            spirit.input = [event.strafe, vertical as f32, event.forward];
+            spirit.sprint = event.sprint;
+        }
+    }
+    event.forward = 0.0;
+    event.strafe = 0.0;
+    event.jump = false;
+    event.sneak = false;
+    event.forward_key = false;
+    event.backward_key = false;
+    event.left_key = false;
+    event.right_key = false;
+    event.sprint = false;
+}
+
+/// 把镜头放到灵魂位置（每帧插值，其他相机属性沿用原版）。
+pub fn camera_pose(_host: &dyn ClientHost, event: &mut CameraPoseEvent<'_>) {
+    let Some((previous, current)) = lock(&SPIRIT).as_ref().map(|s| (s.previous, s.current)) else {
+        return;
+    };
+    let partial = f64::from(event.partial.clamp(0.0, 1.0));
+    *event.position = std::array::from_fn(|axis| {
+        previous[axis] + (current[axis] - previous[axis]) * partial
+    });
+}
+
+/// 灵魂出窍里按 F5 也不离开第三人称镜头（需要它来渲染本体/镜头位置覆盖）。
+pub fn camera_type_cycle(_host: &mut dyn ClientHost, event: &mut CameraTypeCycleEvent<'_>) {
+    if lock(&SPIRIT).is_some() {
+        *event.next = CameraType::ThirdPersonBack;
+    }
+}
+
+/// 灵魂出窍期间屏蔽挖/放方块等交互，避免手滑动到世界。
+pub fn interaction_triggered(event: &mut InteractionKeyMappingTriggeredEvent) -> Flow {
+    if lock(&SPIRIT).is_some() {
+        event.swing_hand = false;
+        Flow::Cancel
+    } else {
+        Flow::Continue
+    }
 }
 
 // ── 世界内预览 ────────────────────────────────────────────────────────
@@ -5297,7 +5492,7 @@ fn act(host: &mut dyn ClientHost, target: Target) {
                 clear_local_blueprint();
                 let req = crate::bridge::Request { action: 23, ..Default::default() };
                 let _ = crate::bridge::send(host, &req);
-                *lock(&SPIRIT) = None;
+                let _ = leave_spirit_camera(host, true);
                 set_status("已卸载当前蓝图", false);
             }
             MainBtn::Materials => {

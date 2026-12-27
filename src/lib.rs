@@ -4211,12 +4211,32 @@ impl Hooks for LitematicBuilder {
         }
     }
 
-    fn client_level_load(&self, _: &mut dyn ClientHost, event: &mut ClientLevelLoadEvent<'_>) {
-        client::on_client_level_load(event.dimension);
+    fn movement_input(&self, host: &dyn ClientHost, event: &mut mod_api::MovementInputEvent) {
+        client::movement_input(host, event);
     }
 
-    fn client_level_unload(&self, _: &mut dyn ClientHost, event: &mut ClientLevelUnloadEvent<'_>) {
-        client::on_client_level_unload(event.dimension);
+    fn camera_pose(&self, host: &dyn ClientHost, event: &mut mod_api::CameraPoseEvent<'_>) {
+        client::camera_pose(host, event);
+    }
+
+    fn camera_type_cycle(&self, host: &mut dyn ClientHost, event: &mut mod_api::CameraTypeCycleEvent<'_>) {
+        client::camera_type_cycle(host, event);
+    }
+
+    fn interaction_key_mapping_triggered(
+        &self,
+        _: &mut dyn ClientHost,
+        event: &mut mod_api::InteractionKeyMappingTriggeredEvent,
+    ) -> Flow {
+        client::interaction_triggered(event)
+    }
+
+    fn client_level_load(&self, host: &mut dyn ClientHost, event: &mut ClientLevelLoadEvent<'_>) {
+        client::on_client_level_load(host, event.dimension);
+    }
+
+    fn client_level_unload(&self, host: &mut dyn ClientHost, event: &mut ClientLevelUnloadEvent<'_>) {
+        client::on_client_level_unload(host, event.dimension);
     }
 
     /// 客户端 tick：本地投影的解析在这里分片推进
