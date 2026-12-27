@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use mod_api::prelude::*;
 use mod_api::{
-    BlockState, Camera, ClientHost, ClientTickPostEvent, Hand, HostBlockStates, ItemKey, ConfigPath, DrawContext, Flow, GuiLayer, GuiLayerDrawEvent,
+    BlockState, Camera, ClientHost, ClientTickPostEvent, Hand, HostBlockStates, ItemKey, ConfigPath, ConfigEntryKind, ConfigFiles, DrawContext, Flow, GuiLayer, GuiLayerDrawEvent,
     GuiLayerPlacement, GuiRenderPostEvent, MouseScrollingEvent, RegisterGuiLayersEvent, SubmitCustomGeometryEvent, Text,
     ModelInstance, ModelRef, TouchInputEvent, WorldDepth, WorldLine, WorldQuad,
     LightCoords, Overlay, SoundPlay, SoundSource,
@@ -609,29 +609,102 @@ enum Target {
 
 // ── 文件与解析 ────────────────────────────────────────────────────────
 
-fn list_files(host: &dyn ClientHost) -> Vec<String> {
-    let files = host.data_files();
-    let Ok(folder) = ConfigPath::new(DATA_DIR) else {
-        return Vec::new();
+/// 递归往下扫几层（`schematics/` 里再套子目录也能找到）
+const SCAN_DEPTH: u8 = 3;
+/// 扫描诊断：列表为空时逐行显示在界面上（哪层目录、列出几项、原始错误）
+static SCAN_NOTES: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+fn human_len(n: u64) -> String {
+    if n >= 1 << 20 {
+        format!("{:.1}MB", n as f64 / (1u64 << 20) as f64)
+    } else if n >= 1 << 10 {
+        format!("{}KB", n >> 10)
+    } else {
+        format!("{n}B")
+    }
+}
+
+fn scan_dir(
+    files: &'static dyn ConfigFiles,
+    folder: &ConfigPath,
+    prefix: &str,
+    depth: u8,
+    found: &mut Vec<String>,
+    notes: &mut Vec<String>,
+) {
+    let label = if prefix.is_empty() {
+        "根目录".to_string()
+    } else {
+        format!("{prefix}/")
     };
-    let mut names: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    let mut listed: Vec<String> = Vec::new();
+    let mut first_err: Option<String> = None;
     let mut after: Option<String> = None;
-    for _ in 0..8 {
-        let Ok(page) = files.list(&folder, after.as_deref(), 64) else {
-            break;
-        };
-        if page.is_empty() {
-            break;
-        }
-        after = page.last().map(|entry| entry.name.clone());
-        for entry in page {
-            if entry.name.to_ascii_lowercase().ends_with(".litematic") {
-                names.push(entry.name);
+    let mut subdirs: Vec<String> = Vec::new();
+    for page_no in 0..8 {
+        match files.list(folder, after.as_deref(), 64) {
+            Ok(page) => {
+                if page.is_empty() {
+                    break;
+                }
+                after = page.last().map(|entry| entry.name.clone());
+                for entry in page {
+                    total += 1;
+                    let rel = if prefix.is_empty() {
+                        entry.name.clone()
+                    } else {
+                        format!("{prefix}/{}", entry.name)
+                    };
+                    if matches!(entry.stat.kind, ConfigEntryKind::Folder) {
+                        listed.push(format!("{}/", entry.name));
+                        subdirs.push(rel);
+                    } else {
+                        listed.push(format!("{}（{}）", entry.name, human_len(entry.stat.len)));
+                        if entry.name.to_ascii_lowercase().ends_with(".litematic") {
+                            found.push(rel);
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                if page_no == 0 {
+                    first_err = Some(format!("{err:?}"));
+                }
+                break;
             }
         }
     }
-    names.sort();
-    names
+    if total == 0 {
+        match first_err {
+            Some(err) => notes.push(format!("{label} 列目录失败：{err}")),
+            None => notes.push(format!("{label} 是空的")),
+        }
+    } else {
+        let shown = listed.iter().take(4).cloned().collect::<Vec<_>>().join("、");
+        let more = if listed.len() > 4 { " …" } else { "" };
+        notes.push(format!("{label} {total} 项：{shown}{more}"));
+    }
+    if depth > 1 {
+        for sub in subdirs {
+            if let Ok(path) = ConfigPath::new(&sub) {
+                scan_dir(files, &path, &sub, depth - 1, found, notes);
+            }
+        }
+    }
+}
+
+/// 新版引擎（原生文件选择器）把导入的文件放在 `data_files()` 根目录，老版本放在
+/// `schematics/` 子目录里；两处都递归扫一遍，并把原始目录内容记成诊断行。
+fn list_files(host: &dyn ClientHost) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    scan_dir(host.data_files(), &ConfigPath::root(), "", SCAN_DEPTH, &mut found, &mut notes);
+    found.sort();
+    found.dedup();
+    notes.truncate(6);
+    *lock(&SCAN_NOTES) = Some(notes);
+    found
 }
 
 /// 只读缓存，绝不碰磁盘：渲染回调里做 IO 会卡帧，甚至被宿主直接掐掉
@@ -706,27 +779,33 @@ fn begin_load(host: &dyn ClientHost, name: &str) {
         SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
         return;
     }
-    let relative = format!("{DATA_DIR}/{name}");
-    let Ok(path) = ConfigPath::new(&relative) else {
-        set_status("文件名不合法", true);
+    // 名字就是相对 data_files() 根的路径，直接读；老列表项再补一次 `schematics/` 前缀
+    let files = host.data_files();
+    let mut bytes: Option<Vec<u8>> = None;
+    let mut last_err = String::from("NotFound");
+    for relative in [name.to_string(), format!("{DATA_DIR}/{name}")] {
+        let Ok(path) = ConfigPath::new(&relative) else {
+            continue;
+        };
+        match files.read(&path) {
+            Ok(found) => {
+                bytes = Some(found);
+                break;
+            }
+            Err(err) => last_err = format!("{err:?}"),
+        }
+    }
+    let Some(bytes) = bytes else {
+        set_status(format!("读不到 {name}（{last_err}）"), true);
         SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
         return;
-    };
-    let files = host.data_files();
-    let bytes = match files.read(&path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            set_status(format!("读不到 {name}（{err:?}）"), true);
-            SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
-            return;
-        }
     };
     if bytes.is_empty() {
         set_status(format!("{name} 是空文件"), true);
         SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
         return;
     }
-    if bytes.len() > (64 << 20) {
+    if bytes.len() > (120 << 20) {
         set_status(format!("文件太大（{} MB）", bytes.len() >> 20), true);
         SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
         return;
@@ -3879,12 +3958,19 @@ fn draw_files(draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits
 
     let current = lock(&MODEL).as_ref().map(|model| model.name.clone());
     if names.is_empty() {
-        let text = if lock(&FILES).is_none() {
-            format!("正在读取 {} 目录…", DATA_DIR)
+        if lock(&FILES).is_none() {
+            text_line(draw, "正在读取投影目录…", 0xFFA8A8A8, x, col_w, &mut y);
         } else {
-            format!("{} 目录里没有 .litematic 文件", DATA_DIR)
-        };
-        text_line(draw, &text, 0xFFA8A8A8, x, col_w, &mut y);
+            let notes = lock(&SCAN_NOTES).clone().unwrap_or_default();
+            if notes.is_empty() {
+                text_line(draw, "模组数据目录 horizon-mod-data/litematic_builder/ 不存在或读不了", 0xFFE0A0A0, x, col_w, &mut y);
+            } else {
+                text_line(draw, "没找到 .litematic。模组看到的内容：", 0xFFE0A0A0, x, col_w, &mut y);
+                for note in &notes {
+                    text_line(draw, note, 0xFFA8C8FF, x, col_w, &mut y);
+                }
+            }
+        }
     } else {
         let start = page * rows;
         for (offset, name) in names.iter().enumerate().skip(start).take(rows) {

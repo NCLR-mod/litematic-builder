@@ -50,7 +50,7 @@ const STALL_LIMIT: u64 = 240;
 /// 解析任务用的定时回调 token
 const PARSE_TOKEN: u64 = 0x6c69_7465_6d61_7431;
 /// 单个文件读取上限
-const MAX_FILE_BYTES: usize = 64 << 20;
+const MAX_FILE_BYTES: usize = 120 << 20;
 /// 读盘最多试几次（被宿主预算掐断时不会自己重来，只能下一 tick 再撞）
 const MAX_READ_TRIES: u8 = 3;
 /// 超过这个大小就先提醒一句（跨边界拷贝是整份的）
@@ -498,17 +498,16 @@ fn blank() -> Vec<Option<ItemStack>> {
 
 // ── 文件列表 ──────────────────────────────────────────────────────────
 
-fn list_files(host: &mut dyn ServerHost) -> Vec<String> {
-    let _ = ensure_data_dir(host);
-    let files = host.data_files();
-    let Ok(folder) = ConfigPath::new(DATA_DIR) else {
-        return Vec::new();
-    };
-
-    let mut names: Vec<String> = Vec::new();
+fn scan_litematic(
+    files: &'static dyn mod_api::ConfigFiles,
+    folder: &ConfigPath,
+    prefix: &str,
+    depth: u8,
+    out: &mut Vec<String>,
+) {
     let mut after: Option<String> = None;
     for _ in 0..8 {
-        let Ok(page) = files.list(&folder, after.as_deref(), 64) else {
+        let Ok(page) = files.list(folder, after.as_deref(), 64) else {
             break;
         };
         if page.is_empty() {
@@ -516,12 +515,32 @@ fn list_files(host: &mut dyn ServerHost) -> Vec<String> {
         }
         after = page.last().map(|entry| entry.name.clone());
         for entry in page {
-            if entry.name.to_ascii_lowercase().ends_with(".litematic") {
-                names.push(entry.name);
+            let rel = if prefix.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{prefix}/{}", entry.name)
+            };
+            if entry.stat.kind == mod_api::ConfigEntryKind::Folder {
+                if depth > 1
+                    && let Ok(sub) = ConfigPath::new(&rel)
+                {
+                    scan_litematic(files, &sub, &rel, depth - 1, out);
+                }
+            } else if entry.name.to_ascii_lowercase().ends_with(".litematic") {
+                out.push(rel);
             }
         }
     }
+}
+
+/// 服务端列表：和客户端一样从 data_files() 根目录递归扫 3 层，返回相对根的路径
+/// （例如 `schematics/a.litematic`）。
+fn list_files(host: &mut dyn ServerHost) -> Vec<String> {
+    let _ = ensure_data_dir(host);
+    let mut names: Vec<String> = Vec::new();
+    scan_litematic(host.data_files(), &ConfigPath::root(), "", 3, &mut names);
     names.sort();
+    names.dedup();
     names
 }
 
@@ -1139,12 +1158,18 @@ fn load(
     name: &str,
 ) -> Result<String, String> {
     let clean = name.trim().trim_matches('"').replace('\\', "/");
-    let relative = if clean.to_ascii_lowercase().ends_with(".litematic") {
-        format!("{DATA_DIR}/{clean}")
+    let clean = if clean.to_ascii_lowercase().ends_with(".litematic") {
+        clean
     } else {
-        format!("{DATA_DIR}/{clean}.litematic")
+        format!("{clean}.litematic")
     };
-    ConfigPath::new(&relative).map_err(|_| "文件名不合法".to_string())?;
+    // 客户端列表给的是相对 data_files() 根的路径（如 `schematics/a.litematic`）；
+    // 老命令 `/litematic load a` 给的可能是裸文件名，校验时两种都接受。
+    let ok = ConfigPath::new(&clean).is_ok()
+        || ConfigPath::new(&format!("{DATA_DIR}/{clean}")).is_ok();
+    if !ok {
+        return Err("文件名不合法".to_string());
+    }
     {
         let mut guard = state.lock().unwrap();
         if let Some(loading) = guard.loading.as_ref() {
@@ -1173,15 +1198,27 @@ fn read_wanted(host: &mut dyn ServerHost, state: &Mutex<State>) -> bool {
         guard.want_tries = guard.want_tries.saturating_add(1);
         (owner, name, guard.want_tries)
     };
-    let relative = format!("{DATA_DIR}/{name}");
-    let Ok(path) = ConfigPath::new(&relative) else {
+    // 名字两种形式都可能：相对数据根的 `schematics/a.litematic`（客户端递归列表给的），
+    // 或者裸文件名 `a.litematic`（先找 schematics/ 下的同名文件）。
+    let mut candidates: Vec<String> = vec![name.clone()];
+    let prefixed = format!("{DATA_DIR}/{name}");
+    if !name.starts_with(&format!("{DATA_DIR}/")) {
+        candidates.push(prefixed);
+    }
+    let mut paths: Vec<(String, ConfigPath)> = Vec::new();
+    for candidate in &candidates {
+        if let Ok(path) = ConfigPath::new(candidate) {
+            paths.push((candidate.clone(), path));
+        }
+    }
+    if paths.is_empty() {
         let mut guard = state.lock().unwrap();
         guard.want = None;
         guard.want_tries = 0;
         drop(guard);
         tell_to(host, state, owner, "文件名不合法");
         return true;
-    };
+    }
     if tries > MAX_READ_TRIES {
         let mut guard = state.lock().unwrap();
         guard.want = None;
@@ -1196,31 +1233,47 @@ fn read_wanted(host: &mut dyn ServerHost, state: &Mutex<State>) -> bool {
         return true;
     }
     // 大文件先看一眼体积：跨边界拷贝是整份来的，超过几 MB 就容易撞上 100 ms 上限
-    if tries == 1
-        && let Ok(Some(stat)) = host.data_files().stat(&path)
-        && stat.kind == mod_api::ConfigEntryKind::File
-        && stat.len > BIG_FILE_WARN
-    {
-        tell_to(
-            host,
-            state,
-            owner,
-            &format!(
-                "{name} 有 {} MB，手机上读取可能超时（宿主单次调用约 100 ms），先试一次",
-                stat.len >> 20
-            ),
-        );
+    if tries == 1 {
+        for (label, path) in &paths {
+            if let Ok(Some(stat)) = host.data_files().stat(path)
+                && stat.kind == mod_api::ConfigEntryKind::File
+                && stat.len > BIG_FILE_WARN
+            {
+                tell_to(
+                    host,
+                    state,
+                    owner,
+                    &format!(
+                        "{label} 有 {} MB，手机上读取可能超时（宿主单次调用约 100 ms），先试一次",
+                        stat.len >> 20
+                    ),
+                );
+                break;
+            }
+        }
     }
-    let bytes = match host.data_files().read(&path).map_err(|_| ()) {
-        Ok(bytes) => bytes,
-        Err(()) => {
+    let mut got: Option<Vec<u8>> = None;
+    for (_, path) in &paths {
+        if let Ok(bytes) = host.data_files().read(path) {
+            got = Some(bytes);
+            break;
+        }
+    }
+    let bytes = match got {
+        Some(bytes) => bytes,
+        None => {
             let mut guard = state.lock().unwrap();
             let tries = guard.want_tries;
             if tries >= MAX_READ_TRIES {
                 guard.want = None;
                 guard.want_tries = 0;
                 drop(guard);
-                tell_to(host, state, owner, &format!("读不到 {relative}，检查文件是否还在"));
+                tell_to(
+                    host,
+                    state,
+                    owner,
+                    &format!("读不到 {name}：horizon-mod-data/litematic_builder/ 里没有这个文件，检查文件是否还在"),
+                );
             }
             return true;
         }
@@ -1233,7 +1286,7 @@ fn read_wanted(host: &mut dyn ServerHost, state: &Mutex<State>) -> bool {
             host,
             state,
             owner,
-            &format!("文件太大（{} MB），上限 64 MB", bytes.len() >> 20),
+            &format!("文件太大（{} MB），上限 120 MB", bytes.len() >> 20),
         );
         return true;
     }
