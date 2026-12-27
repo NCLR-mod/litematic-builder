@@ -178,6 +178,11 @@ pub fn set_local_panel(state: Option<PanelState>) {
 pub fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext) {
     let [w, h] = draw.size();
     *GUI.lock().unwrap() = [w, h];
+    // 调整投影位置期间，右侧位置让给调整面板，材料清单暂时隐藏
+    if crate::client::spirit_active() {
+        *RECT.lock().unwrap() = [0.0; 4];
+        return;
+    }
 
     let panel = PANEL.lock().unwrap().clone().filter(|panel| panel.visible);
     let panel = panel.or_else(|| {

@@ -3181,73 +3181,145 @@ fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext) {
 }
 
 /// 灵魂出窍调整时顶部的小面板：虚影固定在原地，玩家飞着对准后用「吸附准星」+ 微调按钮定位。
+/// 是否处于「调整位置（灵魂出窍）」状态（材料清单 HUD 在调整期间隐藏，让位给调整面板）
+pub fn spirit_active() -> bool {
+    lock(&SPIRIT).is_some()
+}
+
 fn draw_spirit_overlay(
     draw: &mut dyn DrawContext,
     width: f32,
     height: f32,
     hits: &mut Vec<(Target, [f32; 4])>,
 ) -> [f32; 4] {
-    let panel_w = (width - 12.0).clamp(340.0, 760.0).min((width - 8.0).max(220.0));
-    let x = ((width - panel_w) * 0.5).max(4.0);
-    let y = 5.0_f32.min((height - 60.0).max(0.0));
-    let h = 106.0_f32.min((height - y).max(40.0));
+    // 放在原右侧材料清单的位置（右侧居中，同宽 172），调整时材料清单隐藏
+    let panel_w = 172.0_f32.min((width - 8.0).max(120.0));
+    let pad = 5.0;
+    let inner = panel_w - pad * 2.0;
+    let btn_h = 19.0;
+    let gap = 2.0;
+    let btn_top = 39.0;
+    let rows = 7.0_f32;
+    let panel_h = btn_top + rows * btn_h + (rows - 1.0) * gap + 5.0;
+    let x = (width - panel_w - 3.0).max(3.0);
+    let y = (((height - panel_h) * 0.5) - 10.0).clamp(3.0, (height - panel_h - 3.0).max(3.0));
+    let h = panel_h.min((height - y).max(40.0));
     draw.fill([x, y, panel_w, h], 0xC0100014);
     draw.fill([x, y, panel_w, 1.0], 0xFF7FD4FF);
     draw.fill([x, y + h - 1.0, panel_w, 1.0], 0xFF7FD4FF);
-    let pad = 6.0;
-    let inner = panel_w - pad * 2.0;
-    // 标题行 + 确认/取消
-    let title = cut(draw, "调整位置 · 虚影已固定（移动不再跟着走）", (inner - 184.0).max(60.0));
-    draw.text(&title, [x + 8.0, y + 4.0], 0xFFFFFFFF, true);
-    let ok = [x + panel_w - 180.0, y + 4.0, 106.0, 21.0];
-    let cancel = [x + panel_w - 70.0, y + 4.0, 62.0, 21.0];
-    let _ = draw.widget_button(ok, &Text::literal("确认位置"), true, hover(ok));
-    let _ = draw.widget_button(cancel, &Text::literal("取消"), true, hover(cancel));
-    hits.push((Target::SpiritConfirm, ok));
-    hits.push((Target::SpiritCancel, cancel));
-    // 状态行：落点坐标 + 提示
-    let step = *lock(&STEP);
-    let info = match *lock(&ORIGIN) {
-        Some(o) => format!(
-            "落点 X {} Y {} Z {} · 对准目标点「吸附准星」，再用下方按钮微调",
-            o[0], o[1], o[2]
-        ),
-        None => "对准目标点后点「吸附准星」".to_string(),
+    draw.fill([x, y, 2.0, h], 0xFF7FD4FF);
+
+    // 标题行
+    draw.text("调整位置", [x + 7.0, y + 3.0], 0xFFFFFFFF, true);
+    let tag = "虚影固定";
+    let tag_w = draw.text_width(tag);
+    draw.text(tag, [x + panel_w - tag_w - 6.0, y + 3.0], 0xFFA8A8A8, true);
+
+    // 落点坐标 + 操作提示
+    let coord = match *lock(&ORIGIN) {
+        Some(o) => format!("落点 X {} Y {} Z {}", o[0], o[1], o[2]),
+        None => "还没有落点".to_string(),
     };
-    let fitted = cut(draw, &info, inner);
-    draw.text(&fitted, [x + 8.0, y + 28.0], 0xFF7FD4FF, true);
-    // 第一排：吸附准星 + X/Y 微调
+    let coord = cut(draw, &coord, inner);
+    draw.text(&coord, [x + 7.0, y + 16.0], 0xFF7FD4FF, true);
+    let hint = cut(draw, "对准目标点后点「吸附准星」", inner);
+    draw.text(&hint, [x + 7.0, y + 27.0], 0xFFA8A8A8, true);
+
+    let bx = x + pad;
+    let step = *lock(&STEP);
+    let rot = *lock(&ROT);
+    let mir = *lock(&MIRROR);
+    let mut by = y + btn_top;
+
+    // 第 1 行：吸附准星（整行）
     draw_touch_buttons(
         draw,
-        x + pad,
-        y + 43.0,
+        bx,
+        by,
         inner,
-        24.0,
+        btn_h,
+        &[(Target::Button(Btn::Aim), "吸附准星".to_string())],
+        hits,
+    );
+    by += btn_h + gap;
+    // 第 2 行：X 微调
+    draw_touch_buttons(
+        draw,
+        bx,
+        by,
+        inner,
+        btn_h,
         &[
-            (Target::Button(Btn::Aim), "吸附准星".to_string()),
             (Target::Button(Btn::MoveX(-1)), format!("X−{step}")),
             (Target::Button(Btn::MoveX(1)), format!("X＋{step}")),
+        ],
+        hits,
+    );
+    by += btn_h + gap;
+    // 第 3 行：Y 微调
+    draw_touch_buttons(
+        draw,
+        bx,
+        by,
+        inner,
+        btn_h,
+        &[
             (Target::Button(Btn::MoveY(-1)), format!("Y−{step}")),
             (Target::Button(Btn::MoveY(1)), format!("Y＋{step}")),
         ],
         hits,
     );
-    // 第二排：Z 微调 + 步长 / 旋转 / 镜像
-    let rot = *lock(&ROT);
-    let mir = *lock(&MIRROR);
+    by += btn_h + gap;
+    // 第 4 行：Z 微调
     draw_touch_buttons(
         draw,
-        x + pad,
-        y + 71.0,
+        bx,
+        by,
         inner,
-        24.0,
+        btn_h,
         &[
             (Target::Button(Btn::MoveZ(-1)), format!("Z−{step}")),
             (Target::Button(Btn::MoveZ(1)), format!("Z＋{step}")),
-            (Target::Button(Btn::Step), format!("步长:{step}格")),
+        ],
+        hits,
+    );
+    by += btn_h + gap;
+    // 第 5 行：旋转 / 镜像
+    draw_touch_buttons(
+        draw,
+        bx,
+        by,
+        inner,
+        btn_h,
+        &[
             (Target::Button(Btn::Rotate), format!("旋转:{}°", (rot & 3) * 90)),
             (Target::Button(Btn::Mirror), format!("镜像:{}", if mir { "开" } else { "关" })),
         ],
+        hits,
+    );
+    by += btn_h + gap;
+    // 第 6 行：步长 / 取消
+    draw_touch_buttons(
+        draw,
+        bx,
+        by,
+        inner,
+        btn_h,
+        &[
+            (Target::Button(Btn::Step), format!("步长:{step}格")),
+            (Target::SpiritCancel, "取消".to_string()),
+        ],
+        hits,
+    );
+    by += btn_h + gap;
+    // 第 7 行：确认位置（整行）
+    draw_touch_buttons(
+        draw,
+        bx,
+        by,
+        inner,
+        btn_h,
+        &[(Target::SpiritConfirm, "确认位置".to_string())],
         hits,
     );
     [x, y, panel_w, h]
@@ -3270,7 +3342,7 @@ fn draw_main(host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, heig
     let gap = 5.0;
     let col2 = margin_x + btn_w + (width * 0.055).max(22.0);
 
-    draw.text("投影搭建器 v0.27.43 主菜单", [margin_x, 12.0], 0xFFFFFFFF, true);
+    draw.text(&format!("投影搭建器 v{} 主菜单", env!("CARGO_PKG_VERSION")), [margin_x, 12.0], 0xFFFFFFFF, true);
     let close_rect = [width - 128.0, 10.0, 118.0, 26.0];
     let _ = draw.widget_button(close_rect, &Text::literal("退出菜单"), true, hover(close_rect));
     hits.push((Target::Close, close_rect));

@@ -1,7 +1,7 @@
 id = "litematic_builder"
 name = "投影搭建器"
-version = "0.27.49"
-description = """0.27.49：优化投影界面与放置体验——悬浮「投影」按钮可自由拖动并记住位置；调整位置改为虚影固定不跟随移动，新增灵魂出窍面板「吸附准星」、X/Y/Z 微调、旋转/镜像（保留落点）。"""
+version = "0.27.50"
+description = """0.27.50：调整位置面板移到右侧材料清单位置（竖排：吸附准星/XYZ微调/旋转镜像/步长/确认取消），调整期间自动隐藏材料清单。"""
 
 
 authors = ["NCLR community"]
@@ -12,4 +12,4 @@ wasm_memory_mib = 256
 
 [wasm]
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
-sha512 = "b8565195e193a4bfb25a7265a9eb841d9e655dd66208daa80cb90951db7c82be0609d27af8512acc9e2053bca323c93ed6b2f90e724341270eb4bfae77cb855e"
+sha512 = "2d222bc67df2958a172c51c96e6e1364942a2aea31b2dc060cf38a6f136a11bcf2b8ff64b54e0e6a4b43d4fff4381a32f0b1b0922a7f57e411c87c69b4733c39"
