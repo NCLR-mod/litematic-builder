@@ -1595,60 +1595,124 @@ fn find_ghost_near_ray(
         -sin_pitch,
         cos_yaw * cos_pitch,
     ];
-    let world_level = host.local_player().and_then(|p| p.entity().level(host));
+    let level = host.local_player()?.entity().level(host)?;
     let states = palette_states(host, model);
-    let mut best: Option<(PlaceTarget, f64)> = None;
-    for &(lx, ly, lz, block) in &model.all_blocks {
-        // 单层模式（含自动升层）只能放当前层的虚影，绝不提前放上层/下层
-        if !slice.contains(lx as usize,ly as usize,lz as usize) {
-            continue;
-        }
-        if !matches.get(block as usize).copied().unwrap_or(false) {
-            continue;
-        }
-        // The render cache can lag world changes. Live state is authoritative.
-        let world = [
-            origin[0] + lx as i32,
-            origin[1] + ly as i32,
-            origin[2] + lz as i32,
-        ];
-        // 世界里已经是同种方块（朝向状态可能不同）就算放好，避免漏斗/箱子重复放
-        let Some(level) = world_level else { continue; };
-        let Some(expected) = states.get(block as usize).copied().flatten() else { continue; };
-        let Some(actual) = level.block_state(host, world) else { continue; };
-        if state_matches(Some(actual), Some(expected))
-            || !auto_cell_available(host,model,block,actual)
-            || !level.is_loaded(host, world)
-        {
-            continue;
-        }
-        let center = [
-            world[0] as f64 + 0.5,
-            world[1] as f64 + 0.5,
-            world[2] as f64 + 0.5,
-        ];
-        let v = [
-            center[0] - eye[0],
-            center[1] - eye[1],
-            center[2] - eye[2],
-        ];
-        let along = v[0] * dir[0] + v[1] * dir[1] + v[2] * dir[2];
-        let len2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-        // 只找真正伸手够得着的（到眼睛的距离），不是沿视线能瞄到多远
-        if along < 0.1 || len2 > max_dist * max_dist {
-            continue;
-        }
-        let perp2 = len2 - along * along;
-        // 准星旁边很窄的一圈才算“对着这片空气”，避免乱放旁边的虚影
-        if perp2 > max_perp * max_perp {
-            continue;
-        }
-        let score = perp2 + along * 0.03;
-        if best.as_ref().is_none_or(|(_, s)| score < *s) {
-            best = Some((PlaceTarget { world, block }, score));
+    // Check only geometrically eligible cells, best score first.
+    near_ray_candidates(model, origin, eye, dir, matches, slice, max_dist, max_perp)
+        .into_iter()
+        .map(|(target, _)| target)
+        .find(|target| {
+            let Some(expected) = states.get(target.block as usize).copied().flatten() else { return false; };
+            if !level.is_loaded(host, target.world) { return false; }
+            let Some(actual) = level.block_state(host, target.world) else { return false; };
+            !state_matches(Some(actual), Some(expected))
+                && auto_cell_available(host, model, target.block, actual)
+        })
+}
+
+/// A block center must lie within reach. At 4.55 blocks this inspects at
+/// most 1000 positions regardless of schematic size or the scan-cache cap.
+fn near_ray_candidates(
+    model: &Model, origin: [i32; 3], eye: [f64; 3], dir: [f64; 3],
+    matches: &[bool], slice: RenderSlice, max_dist: f64, max_perp: f64,
+) -> Vec<(PlaceTarget, f64)> {
+    if !eye.iter().chain(dir.iter()).all(|x| x.is_finite())
+        || !(0.0..=AUTO_REACH).contains(&max_dist)
+        || !max_perp.is_finite() || max_perp < 0.0
+    { return Vec::new(); }
+    let mut lo = [0; 3];
+    let mut hi = [0; 3];
+    for i in 0..3 {
+        let center = eye[i] - f64::from(origin[i]) - 0.5;
+        let extent = model.size[i].min(i32::from(u16::MAX));
+        lo[i] = ((center - max_dist).ceil() as i32).max(0);
+        hi[i] = ((center + max_dist).floor() as i32).min(extent.saturating_sub(1));
+        if lo[i] > hi[i] { return Vec::new(); }
+    }
+    let mut candidates = Vec::new();
+    for y in lo[1]..=hi[1] {
+        for z in lo[2]..=hi[2] {
+            for x in lo[0]..=hi[0] {
+                if !slice.contains(x as usize, y as usize, z as usize) { continue; }
+                let (Some(wx), Some(wy), Some(wz)) =
+                    (origin[0].checked_add(x), origin[1].checked_add(y), origin[2].checked_add(z))
+                else { continue; };
+                let v = [
+                    f64::from(wx) + 0.5 - eye[0],
+                    f64::from(wy) + 0.5 - eye[1],
+                    f64::from(wz) + 0.5 - eye[2],
+                ];
+                let along = v[0] * dir[0] + v[1] * dir[1] + v[2] * dir[2];
+                let len2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                if along < 0.1 || len2 > max_dist * max_dist { continue; }
+                let perp2 = len2 - along * along;
+                if perp2 > max_perp * max_perp { continue; }
+                let Some(block) = ghost_block_at(model, x as u16, y as u16, z as u16) else { continue; };
+                if !matches.get(block as usize).copied().unwrap_or(false) { continue; }
+                candidates.push((PlaceTarget { world: [wx, wy, wz], block }, perp2 + along * 0.03));
+            }
         }
     }
-    best.map(|(t, _)| t)
+    // Stable Y/Z/X order for ties.
+    candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+    candidates
+}
+
+#[cfg(test)]
+#[test]
+fn near_ray_large_schematic_queries_beyond_scan_cap_and_respects_slice() {
+    use crate::litematic::Structure;
+    let layers = vec![(0..100).map(|z| Run { x:0, z, len:100, block:0 }).collect::<Vec<_>>(); 31];
+    let model = build_model("near-ray", Structure {
+        size:[100,31,100], region_boxes:None, palette:vec!["minecraft:stone".into()],
+        layers, regions:1, blocks:310_000,
+    }, false);
+    assert_eq!(model.all_blocks.len(), 300_000);
+    let origin = [-200, -40, -300];
+    let eye = [-190.5, -9.5, -290.5];
+    let dir = [0.0, 0.0, 1.0];
+    let top = RenderSlice::new(model.size, 1, LayerMode::Single, 30, 30);
+    let got = near_ray_candidates(&model, origin, eye, dir, &[true], top, AUTO_REACH, 1.5);
+    assert!(!got.is_empty());
+    assert_eq!(got[0].0.world, [-191, -10, -290]);
+    assert!(got.len() < 100);
+    assert!(got.iter().all(|(t,_)| t.world[1] == -10 && t.block == 0));
+    assert!(got.windows(2).all(|w| w[0].1 <= w[1].1));
+    assert!(near_ray_candidates(&model, origin, eye, dir, &[false], top, AUTO_REACH, 1.5).is_empty());
+    let below = RenderSlice::new(model.size, 1, LayerMode::Single, 0, 0);
+    assert!(near_ray_candidates(&model, origin, eye, dir, &[true], below, AUTO_REACH, 1.5).is_empty());
+    assert!(near_ray_candidates(&model, origin, [f64::NAN,0.,0.], dir, &[true], top, AUTO_REACH, 1.5).is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn near_ray_matches_reference_scoring_with_negative_origin_and_clipped_slice() {
+    use crate::litematic::Structure;
+    let model = build_model("near-ray-small", Structure {
+        size:[12,8,12], region_boxes:None, palette:vec!["minecraft:stone".into(),"minecraft:dirt".into()],
+        layers:(0..8).map(|y| (0..12).map(|z| Run{x:0,z,len:12,block: (y+z)%2}).collect()).collect(),
+        regions:1,blocks:1152,
+    }, false);
+    let origin = [-30,-4,-21];
+    let eye = [-25.3, -0.2, -18.7];
+    let slice = RenderSlice::new(model.size, 0, LayerMode::Range, 2, 6);
+    for dir in [[0.,0.,1.],[0.,0.,-1.],[0.,1.,0.],[0.6,0.,0.8]] {
+        let got = near_ray_candidates(&model, origin, eye, dir, &[true,false], slice, AUTO_REACH, 1.5);
+        let mut expected = Vec::new();
+        for &(x,y,z,block) in &model.all_blocks {
+            if block != 0 || !slice.contains(x as usize,y as usize,z as usize) { continue; }
+            let w = [origin[0]+i32::from(x),origin[1]+i32::from(y),origin[2]+i32::from(z)];
+            let v = [f64::from(w[0])+0.5-eye[0],f64::from(w[1])+0.5-eye[1],f64::from(w[2])+0.5-eye[2]];
+            let along = v[0]*dir[0]+v[1]*dir[1]+v[2]*dir[2];
+            let len2 = v[0]*v[0]+v[1]*v[1]+v[2]*v[2];
+            let perp2 = len2-along*along;
+            if along >= 0.1 && len2 <= AUTO_REACH*AUTO_REACH && perp2 <= 1.5*1.5 {
+                expected.push((w,perp2+along*0.03));
+            }
+        }
+        expected.sort_by(|a,b| a.1.total_cmp(&b.1));
+        assert_eq!(got.iter().map(|(t,s)|(t.world,*s)).collect::<Vec<_>>(),expected);
+    }
 }
 
 /// 从玩家真实眼睛沿视线做体素 DDA，返回准星第一个命中的“手持方块对应的、未放置的虚影”。
@@ -2175,6 +2239,13 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
         }
         *c
     };
+    if !ui.auto_use_hold {
+        if credit_now == 0 { return; }
+        let tick = TICK_NO.load(Ordering::Relaxed);
+        let mut pending = lock(&AUTO_PENDING);
+        pending.retain(|(_, _, _, sent, _)| tick.wrapping_sub(*sent) <= 20);
+        if !pending.is_empty() { return; }
+    }
     let Some(model) = lock(&MODEL).clone() else {
         if ui.auto_use_hold{*lock(&EASY_HOLD)=Some(false);}return;
     };
