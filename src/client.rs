@@ -51,6 +51,7 @@ static SERVER_DIM: Mutex<Option<String>> = Mutex::new(None);
 /// 客户端进入新世界/新服务器：从标题/断开后加入时清掉上一局的「服务端已装模组」标记，
 /// 否则单机玩过再进远程原版服会继续走服务端通道，自动放置发包回退永远不触发。
 pub fn on_client_level_load(host: &dyn ClientHost, dimension: &str) {
+    if lock_server_dim().is_some() { finish_layer_session(host); }
     clear_easy_hold();
     *lock(&PLACED)=(None,BTreeSet::new(),0);
     lock(&AUTO_PENDING).clear();
@@ -76,6 +77,7 @@ pub fn on_client_level_load(host: &dyn ClientHost, dimension: &str) {
 pub fn on_client_level_unload(host: &dyn ClientHost, dimension: &str) {
     let mut dim = lock_server_dim();
     if dim.as_deref() == Some(dimension) {
+        finish_layer_session(host);
         SERVER_HERE.store(false, Ordering::Relaxed);
         release_spirit_on_level_change(host);
         SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
@@ -908,6 +910,7 @@ fn set_status(text: impl Into<String>, bad: bool) {
 
 /// 清掉客户端当前投影的本地虚影/落点/材料与进度缓存（卸载或完工自动卸载共用）
 fn clear_local_blueprint() {
+    capture_layer_range();
     clear_easy_hold();
     *lock(&MODEL) = None;
     MODEL_GEN.fetch_add(1, Ordering::Relaxed);
@@ -2177,7 +2180,9 @@ pub fn tick(host: &mut dyn ClientHost) {
     }
 
     let tick_no = TICK_NO.load(Ordering::Relaxed);
-    if tick_no%20==0{save_view_prefs(host);}
+    update_layer_scope(host);
+    capture_layer_range();
+    if tick_no%20==0{save_view_prefs(host);flush_layer_range(host);}
     // 自动卸载回执：先本地退出灵魂出窍并恢复镜头，再确认服务端清理活动投影
     if AUTO_UNLOAD_HAD_SPIRIT.swap(false, Ordering::Relaxed) {
         let _ = leave_spirit_camera(host, true);
@@ -2256,17 +2261,17 @@ pub fn tick(host: &mut dyn ClientHost) {
     {
         let mut cached = lock(&UI);
         let ui = cached.get_or_insert_with(Ui::default);
-        ui.layer = model.first;
         ui.preview = true;
-        ui.layer_mode = LayerMode::All;
-        ui.layer_axis = 1;
-        ui.layer_end = model.first;
-        if let Some(r) = &restored {
-            if r.layer >= 0 {
-                ui.layer = (r.layer as usize).min(model.layers.len().saturating_sub(1));
-                ui.layer_mode = LayerMode::Single;
-            }
-        }
+        // The original stores its render range per dimension, not per parsed
+        // schematic. Preserve it through reloading and rotation; fall back to
+        // legacy server single-Y restoration only when there is no local range.
+        let saved = lock(&LAYER_PREFS).current;
+        let legacy = restored.as_ref().map(|r| r.layer).filter(|v| *v >= 0);
+        let pref = saved.unwrap_or_else(|| LayerPrefs::initial(model.first, legacy));
+        pref.apply(ui, model.size);
+        // A different schematic/range never arms automatic placement.
+        ui.auto_place = false;
+        clear_easy_hold();
     }
     let model = Arc::new(model);
     // 重进存档或旋转换算重载时保留落点（按底面积中心对齐）；新投影默认放在玩家身前
@@ -2282,6 +2287,7 @@ pub fn tick(host: &mut dyn ClientHost) {
     };
     *lock(&STEP) = 1;
     *lock(&MODEL) = Some(model);
+    capture_layer_range();
     MODEL_GEN.fetch_add(1, Ordering::Relaxed);
     *lock(&PREVIEW_SELECT) = None;
     *lock(&PALETTE_STATES) = None;
@@ -3450,6 +3456,131 @@ fn draw_ghost_strip(
     let shown = cut(draw, &name, (w - icon_w - MARGIN * 2.0).max(16.0));
     draw.text(&shown, [x + MARGIN + icon_w, y + 4.0], 0xFFFFFFFF, true);
     let detail=cut(draw,&detail,(w-2.*MARGIN).max(1.));draw.text(&detail,[x+MARGIN,y+17.],0xFFA8A8A8,true);
+}
+
+// Original Litematica DataManager persists render_range in per-dimension
+// data. Our local X/Y/Z coordinates use the transformed schematic bounds.
+// The file is separate from global preferences and server placement state.
+const LAYER_SCOPE_LIMIT: usize = 1024;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LayerPrefs { axis: usize, mode: LayerMode, first: usize, last: usize }
+impl LayerPrefs {
+    fn initial(first:usize,legacy:Option<i32>)->Self {
+        let a=legacy.filter(|n|*n>=0).map(|n|n as usize).unwrap_or(first);
+        Self{axis:1,mode:if legacy.is_some_and(|n|n>=0){LayerMode::Single}else{LayerMode::All},first:a,last:a}
+    }
+    fn capture(ui:&Ui)->Self {
+        Self{axis:ui.layer_axis.min(2),mode:ui.layer_mode,first:ui.layer.min(u16::MAX as usize),last:ui.layer_end.min(u16::MAX as usize)}
+    }
+    fn apply(self,ui:&mut Ui,size:[i32;3]) {
+        let axis=self.axis.min(2);
+        let top=size[axis].saturating_sub(1).max(0) as usize;
+        let mut first=self.first.min(top);
+        let mut last=self.last.min(top);
+        if self.mode==LayerMode::Range && first>last {std::mem::swap(&mut first,&mut last);}
+        ui.layer_axis=axis;ui.layer_mode=self.mode;ui.layer=first;ui.layer_end=last;
+        ui.auto_place=false;
+    }
+    fn encode(self,key:&str)->Vec<u8> {
+        let mode=match self.mode {LayerMode::All=>0,LayerMode::Single=>1,LayerMode::Above=>2,LayerMode::Below=>3,LayerMode::Range=>4};
+        let mut b=Vec::with_capacity(12+key.len());
+        b.extend(b"LPR1");b.push(self.axis as u8);b.push(mode);
+        b.extend((self.first as u16).to_le_bytes());b.extend((self.last as u16).to_le_bytes());
+        b.extend((key.len() as u16).to_le_bytes());b.extend(key.as_bytes());b
+    }
+    fn decode(bytes:&[u8],key:&str)->Option<Self> {
+        if bytes.len()<12||&bytes[..4]!=b"LPR1"||bytes[4]>2{return None}
+        let mode=match bytes[5]{0=>LayerMode::All,1=>LayerMode::Single,2=>LayerMode::Above,3=>LayerMode::Below,4=>LayerMode::Range,_=>return None};
+        let len=u16::from_le_bytes(bytes[10..12].try_into().ok()?) as usize;
+        if len==0||len>LAYER_SCOPE_LIMIT||bytes.len()!=12+len||&bytes[12..]!=key.as_bytes(){return None}
+        let first=u16::from_le_bytes(bytes[6..8].try_into().ok()?) as usize;
+        let last=u16::from_le_bytes(bytes[8..10].try_into().ok()?) as usize;
+        if mode==LayerMode::Range&&first>last{return None}
+        Some(Self{axis:bytes[4] as usize,mode,first,last})
+    }
+}
+fn layer_scope_key(save:Option<&str>,address:Option<&str>,dim:&str)->Option<String>{
+    let (kind,id)=if let Some(s)=save.filter(|s|!s.trim().is_empty()){("s",s)}
+    else{("m",address.filter(|s|!s.trim().is_empty())?)};
+    if dim.is_empty()||dim.len()>256||id.len()>512{return None}
+    // Length prefix avoids ambiguities. No display name fallback: two saves
+    // can have the same name. The exact key in the file also checks hash collisions.
+    Some(format!("{kind}{}:{id}{dim}",id.len()))
+}
+fn layer_scope(host:&dyn ClientHost)->Option<String>{
+    let server=host.client_session().client_server()?;
+    let dim=host.local_player()?.level(host)?.dimension().id(host)?;
+    if lock_server_dim().as_deref()!=Some(dim.as_str()){return None}
+    layer_scope_key(server.save_folder.as_deref(),server.address.as_deref(),&dim)
+}
+fn layer_scope_file(key:&str)->String{
+    let hash=key.as_bytes().iter().fold(0xcbf29ce484222325u64,|h,b|(h^u64::from(*b)).wrapping_mul(0x100000001b3));
+    format!("projection_range_{hash:016x}.cfg")
+}
+#[derive(Default)]
+struct LayerState { key:Option<String>,current:Option<LayerPrefs>,written:Option<LayerPrefs>,write_blocked:bool }
+static LAYER_PREFS:Mutex<LayerState>=Mutex::new(LayerState{key:None,current:None,written:None,write_blocked:false});
+fn capture_layer_range(){
+    if lock(&MODEL).is_none(){return}
+    let pref=lock(&UI).as_ref().map(LayerPrefs::capture);
+    if let Some(pref)=pref{lock(&LAYER_PREFS).current=Some(pref);}
+}
+fn flush_layer_range(host:&dyn ClientHost){
+    let (key,pref)={
+        let state=lock(&LAYER_PREFS);
+        if state.write_blocked||state.current==state.written{return}
+        let (Some(key),Some(pref))=(&state.key,state.current)else{return};
+        (key.clone(),pref)
+    };
+    if let Ok(path)=ConfigPath::new(&layer_scope_file(&key)) {
+        if host.data_files().write(&path,&pref.encode(&key)).is_ok(){
+            let mut s=lock(&LAYER_PREFS);if s.key.as_deref()==Some(&key){s.written=Some(pref);}
+        }else{
+            // Keep dirty state for retry. No claim of success.
+            set_status("渲染范围保存失败，将重试。",true);
+        }
+    }
+}
+fn reset_layer_session(){
+    clear_local_blueprint();
+    *lock(&LAYER_PREFS)=LayerState::default();
+    *lock(&WANT)=None;*lock(&PARSING)=None;*lock(&RESTORE)=None;*lock(&PRESERVE_ORIGIN)=None;
+    *lock(&AIM_GHOST)=None;lock(&VANILLA_PENDING).clear();
+    if let Some(ui)=lock(&UI).as_mut(){
+        ui.layer_mode=LayerMode::All;ui.layer_axis=1;ui.layer=0;ui.layer_end=0;
+        ui.auto_place=false;ui.screen=Screen::Closed;
+    }
+}
+fn finish_layer_session(host:&dyn ClientHost){
+    capture_layer_range();flush_layer_range(host);
+    release_spirit_on_level_change(host);
+    SPIRIT_AFTER_LOAD.store(false,Ordering::Relaxed);
+    AUTO_UNLOAD_HAD_SPIRIT.store(false,Ordering::Relaxed);
+    AUTO_UNLOAD_ACK.store(false,Ordering::Relaxed);
+    reset_layer_session();
+}
+fn update_layer_scope(host:&dyn ClientHost){
+    let Some(key)=layer_scope(host)else{return};
+    let old=lock(&LAYER_PREFS).key.clone();
+    if old.as_deref()==Some(&key){return}
+    if old.is_some(){finish_layer_session(host);}
+    let (saved,blocked)= match ConfigPath::new(&layer_scope_file(&key)){
+        Ok(path)=>match host.data_files().read(&path){
+            Ok(bytes)=>match LayerPrefs::decode(&bytes,&key){Some(v)=>(Some(v),false),None=>(None,true)},
+            Err(mod_api::ConfigFileError::NotFound)=>(None,false),
+            Err(_)=>(None,true),
+        },
+        Err(_)=>(None,true),
+    };
+    {
+        let mut s=lock(&LAYER_PREFS);
+        s.key=Some(key);s.written=saved;s.write_blocked=blocked;
+        if saved.is_some(){s.current=saved;}
+    }
+    if let Some(pref)=saved&&let Some(model)=lock(&MODEL).clone()&&let Some(ui)=lock(&UI).as_mut(){
+        pref.apply(ui,model.size);ui.auto_place=false;clear_easy_hold();*lock(&AIM_GHOST)=None;
+    }
+    if blocked {set_status("渲染范围存档无法读取，原文件已保留。",true);}
 }
 
 const LAYOUT_FILE: &str = "ui_layout.txt";
@@ -6242,4 +6373,35 @@ fn original_config_preferences_roundtrip_without_arming_placement(){
  assert_eq!(verification_kind(("stairs","east"),("stairs","north"),"stairs","stairs",false),Some(3));
  assert_eq!(verification_kind(("stone",""),("stairs","north"),"stone","stairs",false),Some(1));
  assert_eq!(verification_kind(("air",""),("stairs","north"),"air","stairs",true),Some(0));
+}
+
+#[cfg(test)]
+#[test]
+fn dimension_layer_ranges_roundtrip_and_reject_wrong_scope(){
+    let a=layer_scope_key(Some("same-name-a"),None,"minecraft:overworld").unwrap();
+    let b=layer_scope_key(Some("same-name-b"),None,"minecraft:overworld").unwrap();
+    let nether=layer_scope_key(Some("same-name-a"),None,"minecraft:the_nether").unwrap();
+    let remote=layer_scope_key(None,Some("same-name-a"),"minecraft:overworld").unwrap();
+    assert_ne!(a,b);assert_ne!(a,nether);assert_ne!(a,remote);
+    assert_ne!(layer_scope_file(&a),layer_scope_file(&b));
+    assert_ne!(layer_scope_file(&a),layer_scope_file(&nether));
+    assert!(layer_scope_key(None,None,"minecraft:overworld").is_none());
+    assert!(layer_scope_key(Some(" "),None,"minecraft:overworld").is_none());
+    for axis in 0..3 { for mode in [LayerMode::All,LayerMode::Single,LayerMode::Above,LayerMode::Below,LayerMode::Range]{
+        let p=LayerPrefs{axis,mode,first:4,last:9};let bytes=p.encode(&a);
+        assert_eq!(LayerPrefs::decode(&bytes,&a),Some(p));
+        assert_eq!(LayerPrefs::decode(&bytes,&b),None);
+        assert_eq!(LayerPrefs::decode(&bytes,&nether),None);
+        assert_eq!(LayerPrefs::decode(&bytes[..11],&a),None);
+        let mut bad=bytes.clone();bad[4]=9;assert_eq!(LayerPrefs::decode(&bad,&a),None);
+        let mut bad=bytes.clone();bad[5]=9;assert_eq!(LayerPrefs::decode(&bad,&a),None);
+        let mut ui=Ui::default();ui.auto_place=true;p.apply(&mut ui,[3,6,10]);
+        assert_eq!(ui.layer_axis,axis);assert_eq!(ui.layer_mode,mode);
+        assert_eq!(ui.layer,4.min([2,5,9][axis]));assert_eq!(ui.layer_end,9.min([2,5,9][axis]));
+        assert!(!ui.auto_place);
+    }}
+    let bad=LayerPrefs{axis:1,mode:LayerMode::Range,first:9,last:4}.encode(&a);
+    assert_eq!(LayerPrefs::decode(&bad,&a),None);
+    assert_eq!(LayerPrefs::initial(2,None),LayerPrefs{axis:1,mode:LayerMode::All,first:2,last:2});
+    assert_eq!(LayerPrefs::initial(2,Some(7)),LayerPrefs{axis:1,mode:LayerMode::Single,first:7,last:7});
 }
