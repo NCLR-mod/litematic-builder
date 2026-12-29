@@ -69,6 +69,7 @@ struct Plan {
     palette: Vec<BlockState>,
     /// 每个调色板项对应的物品（石头/木板…），没有物品形态的为 None
     items: Vec<Option<ItemKey>>,
+    unit_costs: Vec<u32>,
     /// 每个调色板项的可读名字，用于材料提示
     labels: Vec<String>,
     /// 每个调色板项原始方块串（`minecraft:white_concrete`），给客户端查图标
@@ -964,6 +965,7 @@ struct PlanBuild {
     source: String,
     palette: Vec<BlockState>,
     items: Vec<Option<ItemKey>>,
+    unit_costs: Vec<u32>,
     labels: Vec<String>,
     raw: Vec<String>,
     remap: Vec<u16>,
@@ -984,6 +986,7 @@ impl PlanBuild {
         let mut items: Vec<Option<ItemKey>> = Vec::new();
         let mut labels: Vec<String> = Vec::new();
         let mut raw: Vec<String> = Vec::new();
+        let mut unit_costs=Vec::new();
         let mut remap: Vec<u16> = vec![litematic::EMPTY; structure.palette.len()];
         let air_item = Identifier::parse("minecraft:air")
             .ok()
@@ -1004,6 +1007,7 @@ impl PlanBuild {
             if let Some(state) = host.block_state_id(text) {
                 remap[i] = palette.len() as u16;
                 palette.push(state);
+                unit_costs.push(if client::is_double_slab(text){2}else{1});
                 let base = text.split('[').next().unwrap_or(text).trim();
                 let base_id = base.strip_prefix("minecraft:").unwrap_or(base);
                 if fluid {
@@ -1030,6 +1034,7 @@ impl PlanBuild {
             source: name.to_string(),
             palette,
             items,
+            unit_costs,
             labels,
             raw,
             remap,
@@ -1060,6 +1065,7 @@ impl PlanBuild {
             let mut added: HashMap<ItemKey, u64> = HashMap::new();
             let remap = &self.remap;
             let items = &self.items;
+            let units=&self.unit_costs;
             layer.retain_mut(|run| {
                 let mapped = remap
                     .get(run.block as usize)
@@ -1074,7 +1080,7 @@ impl PlanBuild {
                 let count = u64::from(run.len);
                 total += count;
                 if let Some(Some(item)) = items.get(mapped as usize).copied() {
-                    *added.entry(item).or_insert(0) += count;
+                    *added.entry(item).or_insert(0) += count*u64::from(units[mapped as usize]);
                 }
                 true
             });
@@ -1108,6 +1114,7 @@ impl PlanBuild {
             source: self.source,
             palette: self.palette,
             items: self.items,
+            unit_costs:self.unit_costs,
             labels: self.labels,
             raw: self.raw,
             needed: self.needed,
@@ -1679,6 +1686,28 @@ fn release_forceload(
 /// 表现就是「已载入」后点开始搭建没反应 / 材料清单一直不出来。改为超过 1,500
 /// 格直接按投影静态清单算材料（不做「地里本来就有」的逐格比对）。
 const EFFECTIVE_SCAN_LIMIT: u64 = 1500;
+fn split_material_cost(cost:u32,inv:u32,chest:u32)->Option<(u32,u32)>{
+    let first=cost.min(inv);let second=cost-first;
+    (second<=chest).then_some((first,second))
+}
+#[test]fn actual_material_sources_never_allocate_partial_double_slab(){
+    assert_eq!(split_material_cost(2,1,0),None);
+    assert_eq!(split_material_cost(2,0,1),None);
+    assert_eq!(split_material_cost(2,1,1),Some((1,1)));
+    assert_eq!(split_material_cost(2,2,4),Some((2,0)));
+    assert_eq!(split_material_cost(2,0,2),Some((0,2)));
+    assert_eq!(split_material_cost(1,1,0),Some((1,0)));
+}
+fn plan_cell_cost(host:&dyn Host,plan:&Plan,block:u16,actual:Option<BlockState>)->u32{
+    let target=plan.palette[block as usize];
+    if actual==Some(target){return 0}
+    let unit=plan.unit_costs[block as usize];
+    if unit==2 && let Some(state)=actual && state.block()==target.block() &&
+        let (Some(wanted),Some(have))=(host.block_state_string(target),host.block_state_string(state)){
+        return client::double_slab_cost(&wanted,&have)
+    }
+    unit
+}
 fn effective_required(
     host: &dyn ServerHost,
     dimension: &str,
@@ -1710,10 +1739,9 @@ fn effective_required(
                 ];
                 // block_state 在区块没加载时会返回 None，直接当作「不在世界里 / 需要放」，
                 // 少调一次 is_loaded，边界调用次数减半。
-                if level.block_state(host, pos) == Some(target) {
-                    continue;
-                }
-                *needed.entry(item).or_insert(0) += 1;
+                let actual=level.block_state(host,pos);
+                if actual==Some(target){continue;}
+                *needed.entry(item).or_insert(0) += u64::from(plan_cell_cost(host,plan,run.block,actual));
             }
         }
     }
@@ -1731,7 +1759,7 @@ fn needed_between_layers(
     for layer in plan.layers.iter().take(last + 1).skip(layer_first) {
         for run in layer {
             if let Some(Some(item)) = plan.items.get(run.block as usize).copied() {
-                *needed.entry(item).or_insert(0) += u64::from(run.len);
+                *needed.entry(item).or_insert(0) += u64::from(run.len)*u64::from(plan.unit_costs[run.block as usize]);
             }
         }
     }
@@ -1761,6 +1789,7 @@ fn apply_overrides(
         .and_then(|id| host.item_key(&id));
     let mut palette = plan.palette.clone();
     let mut items = plan.items.clone();
+    let mut unit_costs=plan.unit_costs.clone();
     let mut labels = plan.labels.clone();
     let raw = plan.raw.clone();
     let mut drop_palette: Vec<bool> = vec![false; palette.len()];
@@ -1777,6 +1806,7 @@ fn apply_overrides(
             && let Some(state) = host.block_state_id(replacement)
         {
             palette[i] = state;
+            unit_costs[i]=if host.block_state_string(state).is_some_and(|s|client::is_double_slab(&s)){2}else{1};
             items[i] = block_item_key(host, state, air_item);
             labels[i] = replacement.trim_start_matches("minecraft:").to_string();
         }
@@ -1793,7 +1823,7 @@ fn apply_overrides(
         for run in &kept {
             total += u64::from(run.len);
             if let Some(Some(item)) = items.get(run.block as usize).copied() {
-                *needed.entry(item).or_insert(0) += u64::from(run.len);
+                *needed.entry(item).or_insert(0) += u64::from(run.len)*u64::from(unit_costs[run.block as usize]);
             }
         }
         layers.push(kept);
@@ -1807,6 +1837,7 @@ fn apply_overrides(
         source: plan.source.clone(),
         palette,
         items,
+        unit_costs,
         labels,
         raw,
         needed,
@@ -3306,11 +3337,15 @@ fn built_counts(
                     y,
                     i32::from(run.z) + origin[2],
                 ];
-                if let Some(actual) = level.block_state(host, pos)
-                    && (actual == target || actual.block().id(host) == target.block().id(host))
-                {
-                    *built.entry(item).or_insert(0) += 1;
-                    total += 1;
+                if let Some(actual)=level.block_state(host,pos){
+                    let units=plan.unit_costs[run.block as usize];
+                    if actual==target {
+                        *built.entry(item).or_insert(0)+=u64::from(units);total+=1;
+                    }else if units==2&&actual.block()==target.block()&&
+                        host.block_state_string(target).zip(host.block_state_string(actual)).is_some_and(|(w,a)|client::double_slab_merge_face(&w,&a).is_some()) {
+                        // A single half is one material already present, but not a completed cell.
+                        *built.entry(item).or_insert(0)+=1;
+                    }
                 }
             }
         }
@@ -3363,7 +3398,7 @@ fn build_material_list(
                     need: 0,
                 }
             });
-            entry.need += u64::from(run.len);
+            entry.need += u64::from(run.len)*u64::from(plan.unit_costs[run.block as usize]);
         }
     }
     let mut rows: Vec<bridge::MatRow> = Vec::new();
@@ -3537,7 +3572,15 @@ fn try_auto_place(
             .is_some_and(|h|h.miss||h.block==p) {continue;}
         // 同种方块已放下就算放好：漏斗/箱子等朝向状态和蓝图不一致时不再重复放置
         let Some(actual) = level.block_state(host,p) else {continue;};
-        if actual==target || host.block_states().replaceable(actual)!=Some(true){continue;}
+        if actual==target{continue;}
+        let merged=host.block_state_string(actual).and_then(|text|client::double_slab_merge_face(state_text,&text));
+        if host.block_states().replaceable(actual)!=Some(true)&&merged.is_none(){continue;}
+        if let Some(face)=merged {
+            let end=[p[0]as f64+0.5,p[1]as f64+if face==1{0.49}else{0.51},p[2]as f64+0.5];
+            let Some(h)=level.clip(host,eye,end,ClipBlock::Outline,ClipFluid::None)else{continue};
+            let needed=if face==1{mod_api::BlockFace::Up}else{mod_api::BlockFace::Down};
+            if h.miss||h.inside||h.world_border||h.block!=p||h.face!=needed{continue}
+        }
         if let Some((min, max)) = player_box
             && p[0] >= min[0]
             && p[0] <= max[0]
@@ -3596,7 +3639,9 @@ fn try_auto_place(
     let original_stack=stack.clone();
     let Some(&write_pos)=positions.first() else {return;};
     let Some(previous_state)=level.block_state(host,write_pos) else {return;};
-    if previous_state==target || host.block_states().replaceable(previous_state)!=Some(true){return;}
+    let actual_text=host.block_state_string(previous_state).unwrap_or_default();
+    if previous_state==target || (host.block_states().replaceable(previous_state)!=Some(true)&&client::double_slab_merge_face(state_text,&actual_text).is_none()){return;}
+    let unit_cost=client::double_slab_cost(state_text,&actual_text);
     let mut deducted: Option<Option<ItemStack>>=None;
     if !creative && fluid_bucket.is_some() {
         // 放水源/岩浆源消耗桶：手里换成空桶（与原版用水桶/岩浆桶一致）
@@ -3610,12 +3655,12 @@ fn try_auto_place(
         }
         deducted=Some(Some(empty_stack));
     } else if !creative {
-        let allowed = positions.len().min(stack.count() as usize);
+        let allowed = positions.len().min((stack.count()/unit_cost) as usize);
         positions.truncate(allowed);
         if positions.is_empty() {
             return;
         }
-        let left_count = stack.count() - allowed as u32;
+        let left_count = stack.count() - allowed as u32*unit_cost;
         let value = if left_count == 0 {
             // 手持已经是最后 1 个：set_count(0) 会失败，直接用 None 清空槽位
             None
@@ -4757,6 +4802,7 @@ impl Hooks for LitematicBuilder {
         let bounds = level.height(host);
         let mut prefix = 0usize;
         let mut needs: Vec<bool> = Vec::with_capacity(positions.len());
+        let mut costs:Vec<u32>=Vec::with_capacity(positions.len());
         let mut out_of_bounds: Option<String> = None;
         let mut new_force: Option<[i32; 2]> = None;
         // 0.7.3：同一个区块里连续的很多格只查一次 is_loaded，后面直接 block_state，
@@ -4802,9 +4848,11 @@ impl Hooks for LitematicBuilder {
                 };
                 let target = plan.palette[run.block as usize];
                 needs.push(current != target);
+                costs.push(plan_cell_cost(host,&plan,run.block,Some(current)));
             } else {
                 // 创造模式不回读每格方块状态：整批直接写，显著减少跨边界调用
                 needs.push(true);
+                costs.push(0);
             }
             prefix += 1;
         }
@@ -4869,7 +4917,7 @@ impl Hooks for LitematicBuilder {
             let work = positions[index];
             let run = plan.layers[work.layer][work.run];
             if let Some(Some(item)) = plan.items.get(run.block as usize).copied() {
-                *need.entry(item).or_insert(0) += 1;
+                *need.entry(item).or_insert(0) += costs[index];
             }
         }
 
@@ -4879,7 +4927,7 @@ impl Hooks for LitematicBuilder {
         let mut taken: HashMap<ItemKey, u32> = HashMap::new();
         let mut pulled: HashMap<ItemKey, u32> = HashMap::new();
         // 每一格用的是背包(true)还是箱子(false)的料，用于部分写入时退料
-        let mut sources: Vec<bool> = vec![true; prefix];
+        let mut sources:Vec<(u32,u32)>=vec![(0,0);prefix];
         let mut allowed = prefix;
         let mut missing = String::new();
 
@@ -4917,26 +4965,12 @@ impl Hooks for LitematicBuilder {
                     let work = positions[index];
                     let run = plan.layers[work.layer][work.run];
                     if let Some(Some(item)) = plan.items.get(run.block as usize).copied() {
-                        if inv_left.get(&item).copied().unwrap_or(0) > 0 {
-                            if let Some(left) = inv_left.get_mut(&item) {
-                                *left -= 1;
-                            }
-                            *spend.entry(item).or_insert(0) += 1;
-                            sources[index] = true;
-                        } else if chest_left.get(&item).copied().unwrap_or(0) > 0 {
-                            if let Some(left) = chest_left.get_mut(&item) {
-                                *left -= 1;
-                            }
-                            *taken.entry(item).or_insert(0) += 1;
-                            sources[index] = false;
-                        } else {
-                            missing = plan
-                                .labels
-                                .get(run.block as usize)
-                                .cloned()
-                                .unwrap_or_else(|| "方块".to_string());
-                            break;
-                        }
+                        let Some((from_inv,from_chest))=split_material_cost(costs[index],inv_left.get(&item).copied().unwrap_or(0),chest_left.get(&item).copied().unwrap_or(0)) else{
+                            missing=plan.labels.get(run.block as usize).cloned().unwrap_or_else(||"方块".to_string());break;
+                        };
+                        if from_inv>0{*inv_left.get_mut(&item).unwrap()-=from_inv;*spend.entry(item).or_insert(0)+=from_inv;}
+                        if from_chest>0{*chest_left.get_mut(&item).unwrap()-=from_chest;*taken.entry(item).or_insert(0)+=from_chest;}
+                        sources[index]=(from_inv,from_chest);
                     }
                 }
                 allowed = index + 1;
@@ -5116,11 +5150,9 @@ impl Hooks for LitematicBuilder {
                 let work = positions[index];
                 let run = plan.layers[work.layer][work.run];
                 if let Some(Some(item)) = plan.items.get(run.block as usize).copied() {
-                    if sources[index] {
-                        *back_inv.entry(item).or_insert(0) += 1;
-                    } else {
-                        *back_chest.entry(item).or_insert(0) += 1;
-                    }
+                    let (from_inv,from_chest)=sources[index];
+                    if from_inv>0{*back_inv.entry(item).or_insert(0)+=from_inv;}
+                    if from_chest>0{*back_chest.entry(item).or_insert(0)+=from_chest;}
                 }
             }
             for (key, count) in &back_inv {

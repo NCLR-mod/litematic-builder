@@ -1,7 +1,7 @@
 id = "litematic_builder"
 name = "投影搭建器"
-version = "0.27.62"
-description = "0.27.62：恢复原版独立放置限制、真实子区域范围，并修复长方形蓝图旋转缺块。"
+version = "0.27.63"
+description = "0.27.63：修复双半砖自动放置及实际材料消耗。"
 
 
 authors = ["NCLR community"]
@@ -11,5 +11,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 256
 
 [wasm]
-sha512 = "d090f22eac9113ae07c69aacac0f4f8d6b9ad0bc0ccac5251436f3fd04bb2655b38095068603ef7607a3837c13ec02610c785956ec5feb287b6a6b8bdc9cfeeb"
+sha512 = "4cbc3af8a976b29cf88458349b76ae7602079cc2f5505557402487d7b6a53799f06334766c4fd19cf93c053994bd0663be3da0e6fae8fbac4926b317598f9607"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

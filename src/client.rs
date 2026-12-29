@@ -344,7 +344,7 @@ static PLACED: Mutex<(Option<PlacedKey>, BTreeSet<(u16, u16, u16)>, usize)> =
 static PALETTE_STATES: Mutex<Option<(String, Vec<Option<BlockState>>)>> = Mutex::new(None);
 static PALETTE_ITEMS: Mutex<Option<(String, Vec<Option<ItemKey>>)>> = Mutex::new(None);
 /// 刚发给服务端、等世界回写的自动放置格：((局部坐标), 世界坐标, 调色板下标, 发送 tick)
-static AUTO_PENDING: Mutex<Vec<((u16, u16, u16), [i32; 3], u16, u32)>> = Mutex::new(Vec::new());
+static AUTO_PENDING: Mutex<Vec<((u16, u16, u16), [i32; 3], u16, u32, BlockState)>> = Mutex::new(Vec::new());
 
 // A completed schematic cell must match its resolved full state, not only its block type.
 fn state_matches<T: PartialEq>(actual: Option<T>, expected: Option<T>) -> bool {
@@ -426,7 +426,7 @@ fn scan_placed_tick(host: &dyn ClientHost) {
         if !pending.is_empty() {
             let mut guard = lock(&PLACED);
             let same_key = guard.0.as_ref() == Some(&key);
-            pending.retain(|(local, world, block, sent)| {
+            pending.retain(|(local, world, block, sent, before)| {
                 if tick_now.wrapping_sub(*sent) > 20 {
                     return false;
                 }
@@ -436,6 +436,13 @@ fn scan_placed_tick(host: &dyn ClientHost) {
                     if same_key {
                         guard.1.insert(*local);
                     }
+                    lock(&VANILLA_PENDING).retain(|(p,_)|p!=world);
+                    false
+                } else if actual!=*before && model.palette.get(*block as usize).is_some_and(|wanted|
+                    host.block_state_string(actual).is_some_and(|text|double_slab_merge_face(wanted,&text).is_some())){
+                    // The first actual half is now confirmed. Do not hide the
+                    // unfinished ghost; permit a second real use only after this update.
+                    lock(&VANILLA_PENDING).retain(|(p,_)|p!=world);
                     false
                 } else {
                     true
@@ -538,12 +545,17 @@ fn strict_view(host:&dyn ClientHost)->Option<([f64;3],f32,f32)>{
     if !eye.iter().all(|v|v.is_finite())||!yaw.is_finite()||!pitch.is_finite(){return None}
     Some((eye,yaw,pitch))
 }
-fn easy_visible(host:&dyn ClientHost,target:PlaceTarget,eye:[f64;3])->bool{
+fn easy_visible(host:&dyn ClientHost,model:&Model,target:PlaceTarget,eye:[f64;3])->bool{
     let Some(level)=host.local_player().and_then(|p|p.entity().level(host))else{return false};
     let pos=target.world;
     if !level.is_loaded(host,pos){return false}
     let Some(state)=level.block_state(host,pos)else{return false};
-    if host.block_states().replaceable(state)!=Some(true){return false}
+    if host.block_states().replaceable(state)!=Some(true){
+        let Some(text)=host.block_state_string(state)else{return false};
+        let Some(wanted)=model.palette.get(target.block as usize)else{return false};
+        let Some(face)=double_slab_merge_face(wanted,&text)else{return false};
+        return visible_slab_face(host,level,pos,eye,face).is_some()
+    }
     let center=pos.map(|v|f64::from(v)+0.5);
     level.clip(host,eye,center,ClipBlock::Collider,ClipFluid::None)
         .is_some_and(|hit|hit.miss||hit.block==pos)
@@ -1466,7 +1478,7 @@ fn build_model(name: &str, structure: crate::litematic::Structure, simplified: b
             }
             let base = text.split('[').next().unwrap_or(text).trim();
             let base = base.strip_prefix("minecraft:").unwrap_or(base);
-            *material_counts.entry(base.to_string()).or_insert(0) += u64::from(run.len);
+            *material_counts.entry(base.to_string()).or_insert(0) += u64::from(run.len)*if is_double_slab(text){2}else{1};
         }
     }
     let mut materials: Vec<(String, u64)> = material_counts.into_iter().collect();
@@ -1605,7 +1617,7 @@ fn find_ghost_near_ray(
         let Some(expected) = states.get(block as usize).copied().flatten() else { continue; };
         let Some(actual) = level.block_state(host, world) else { continue; };
         if state_matches(Some(actual), Some(expected))
-            || host.block_states().replaceable(actual) != Some(true)
+            || !auto_cell_available(host,model,block,actual)
             || !level.is_loaded(host, world)
         {
             continue;
@@ -1718,7 +1730,7 @@ fn raycast_ghost_for_auto(
                 else { t = tmz; tmz += tdz; bz += sz; }
                 continue;
             }
-            if host.block_states().replaceable(actual) != Some(true) { return None; }
+            if !auto_cell_available(host,model,block,actual) { return None; }
             let center = [world[0] as f64 + 0.5, world[1] as f64 + 0.5, world[2] as f64 + 0.5];
             let dv = [center[0] - pos[0], center[1] - pos[1], center[2] - pos[2]];
             if dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2] <= AUTO_REACH * AUTO_REACH {
@@ -1834,6 +1846,42 @@ fn state_property<'a>(text: &'a str, key: &str) -> Option<&'a str> {
         (name.trim() == key).then(|| value.trim())
     })
 }
+pub(crate) fn is_double_slab(text:&str)->bool{
+    text.split('[').next().is_some_and(|id|id.starts_with("minecraft:")&&id.ends_with("_slab"))
+        &&state_property(text,"type")==Some("double")
+        &&state_property(text,"waterlogged")!=Some("true")
+}
+pub(crate) fn double_slab_merge_face(wanted:&str,actual:&str)->Option<i32>{
+    if !is_double_slab(wanted)||wanted.split('[').next()!=actual.split('[').next(){return None}
+    match state_property(actual,"type"){Some("bottom")=>Some(1),Some("top")=>Some(0),_=>None}
+}
+pub(crate) fn double_slab_cost(wanted:&str,actual:&str)->u32{
+    if is_double_slab(wanted)&&double_slab_merge_face(wanted,actual).is_none(){2}else{1}
+}
+fn auto_cell_available(host:&dyn ClientHost,model:&Model,block:u16,actual:BlockState)->bool{
+    host.block_states().replaceable(actual)==Some(true)||model.palette.get(block as usize).is_some_and(|wanted|
+      host.block_state_string(actual).is_some_and(|text|double_slab_merge_face(wanted,&text).is_some()))
+}
+fn visible_slab_face(host:&dyn ClientHost,level:mod_api::LevelRef,pos:[i32;3],eye:[f64;3],face:i32)->Option<[f32;3]>{
+    let end=[pos[0] as f64+0.5,pos[1] as f64+if face==1{0.49}else{0.51},pos[2] as f64+0.5];
+    let h=level.clip(host,eye,end,ClipBlock::Outline,ClipFluid::None)?;
+    if h.miss||h.inside||h.world_border||h.block!=pos||face_wire(h.face)!=Some(face){return None}
+    let dist2=(0..3).map(|i|(h.location[i]-eye[i]).powi(2)).sum::<f64>();
+    if !dist2.is_finite()||dist2>4.35*4.35{return None}
+    let cursor=std::array::from_fn(|i|(h.location[i]-pos[i]as f64).clamp(0.,1.)as f32);
+    ((cursor[1]-0.5).abs()<0.02).then_some(cursor)
+}
+#[test]fn double_slab_merge_only_same_native_material_and_correct_face(){
+    let d="minecraft:stone_slab[type=double,waterlogged=false]";
+    assert_eq!(double_slab_merge_face(d,"minecraft:stone_slab[type=bottom,waterlogged=true]"),Some(1));
+    assert_eq!(double_slab_merge_face(d,"minecraft:stone_slab[type=top,waterlogged=false]"),Some(0));
+    assert_eq!(double_slab_merge_face(d,"minecraft:oak_slab[type=top]"),None);
+    assert_eq!(double_slab_merge_face(d,d),None);
+    assert_eq!(double_slab_merge_face("minecraft:stone_slab[type=top]",d),None);
+    assert_eq!(double_slab_cost(d,"minecraft:air"),2);
+    assert_eq!(double_slab_cost(d,"minecraft:stone_slab[type=bottom]"),1);
+    assert_eq!(double_slab_cost("minecraft:stone_slab[type=bottom]","minecraft:air"),1);
+}
 fn cardinal_from_yaw(yaw: f32) -> Option<&'static str> {
     if !yaw.is_finite() { return None; }
     Some(match (yaw / 90.0 + 0.5).floor().rem_euclid(4.0) as u8 {
@@ -1932,8 +1980,9 @@ fn vanilla_try_place(
     // 目标格必须可替换（空气、草、雪层、水等）
     if !level.is_loaded(host, p) { return false; }
     let Some(cur) = level.block_state(host, p) else { return false; };
-    if host.block_states().replaceable(cur) != Some(true) { return false; }
     let Some(text) = model.palette.get(target.block as usize) else { return false; };
+    let merge_face=host.block_state_string(cur).and_then(|actual|double_slab_merge_face(text,&actual));
+    if host.block_states().replaceable(cur) != Some(true) && merge_face.is_none() { return false; }
     if host.block_state_id(text).is_none() { return false; }
     let Some(material) = palette_item_list(host, model).get(target.block as usize).copied().flatten() else { return false; };
     if held_item_key(host) != Some(material) { return false; }
@@ -1970,8 +2019,15 @@ fn vanilla_try_place(
     ];
     let mut best: Option<(i32, [i32; 3], [f32; 3])> = None;
     let mut best_dist = f64::INFINITY;
+    if let Some(face)=merge_face{
+        // Click only the exposed face at the middle of the existing same-material half.
+        let Some(cursor)=visible_slab_face(host,level,p,eye,face)else{return false};
+        best=Some((face,p,cursor));
+    }else {
+    let halves=if is_double_slab(text){vec![text.replace("type=double","type=bottom"),text.replace("type=double","type=top")]}else{vec![text.clone()]};
+    for placement in &halves {
     for (face, normal, cursor) in FACES {
-        let Some(cursor) = placement_cursor(text, face, cursor, yaw) else { continue; };
+        let Some(cursor) = placement_cursor(placement, face, cursor, yaw) else { continue; };
         let q = [p[0] - normal[0], p[1] - normal[1], p[2] - normal[2]];
         if !level.is_loaded(host,q) {continue;}
         let Some(state) = level.block_state(host, q) else { continue; };
@@ -1993,13 +2049,17 @@ fn vanilla_try_place(
         let Some(hit) = level.clip(host,eye,point,ClipBlock::Outline,ClipFluid::None) else {continue;};
         if hit.miss || hit.inside || hit.world_border || hit.block != q || face_wire(hit.face)!=Some(face) {continue;}
         let hit_cursor = std::array::from_fn::<_,3,_>(|i| (hit.location[i] - q[i] as f64).clamp(0.0,1.0) as f32);
-        let Some(wanted) = placement_cursor(text,face,hit_cursor,yaw) else {continue;};
+        let Some(wanted) = placement_cursor(placement,face,hit_cursor,yaw) else {continue;};
+        // Never start a new slab by mistakenly merging a same-material slab in the support cell.
+        if placement.split('[').next().is_some_and(|v|v.ends_with("_slab"))&&sid==placement.split('[').next().unwrap_or("")
+            &&host.block_state_string(state).is_some_and(|s|slab_merges(&s,true,normal,f64::from(hit_cursor[1]))){continue;}
         // If a partial support's true hit falls on the opposite half, skip it.
         if (wanted[1] > 0.5 && hit_cursor[1] <= 0.5) || (wanted[1] < 0.5 && hit_cursor[1] > 0.5) {continue;}
         let dist2 = (0..3).map(|i| (hit.location[i]-eye[i]).powi(2)).sum::<f64>();
         if dist2 > 4.35 * 4.35 || !dist2.is_finite() {continue;}
         if dist2 < best_dist { best=Some((face,q,hit_cursor));best_dist=dist2; }
     }
+    }}
     let Some((face, clicked, cursor)) = best else {
         return false;
     };
@@ -2029,7 +2089,7 @@ fn vanilla_try_place(
                 && (0..=i32::from(u16::MAX)).contains(&ly)
                 && (0..=i32::from(u16::MAX)).contains(&lz)
             {
-                lock(&AUTO_PENDING).push(((lx as u16, ly as u16, lz as u16), p, target.block, tick_now));
+                lock(&AUTO_PENDING).push(((lx as u16, ly as u16, lz as u16), p, target.block, tick_now, cur));
             }
         }
         true
@@ -2140,7 +2200,7 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
     let aimed = raycast_ghost_for_auto(
         host, &model, origin, eye, yaw_deg, pitch_deg, &matches, ui.slice(&model), AUTO_REACH,
     );
-    let aimed=if ui.auto_use_hold{aimed.filter(|t|easy_visible(host,*t,reach_eye))}else{aimed};
+    let aimed=if ui.auto_use_hold{aimed.filter(|t|easy_visible(host,&model,*t,reach_eye))}else{aimed};
     if ui.auto_use_hold{
         let mut arm=lock(&EASY_HOLD);
         if arm.is_none(){*arm=Some(aimed.is_some());}
@@ -2151,7 +2211,7 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
     let tick_wait = TICK_NO.load(Ordering::Relaxed);
     {
         let mut pending = lock(&AUTO_PENDING);
-        pending.retain(|(_, _, _, t)| tick_wait.wrapping_sub(*t) <= 20);
+        pending.retain(|(_, _, _, t, _)| tick_wait.wrapping_sub(*t) <= 20);
         if !pending.is_empty() {
             return;
         }
@@ -2181,15 +2241,16 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
     let Some(target) = target else {
         return;
     };
-    if !easy_visible(host, target, reach_eye) { return; }
+    if !easy_visible(host, &model, target, reach_eye) { return; }
     let pos = target.world;
+    let Some(before)=host.local_player().and_then(|p|p.entity().level(host)).and_then(|l|l.block_state(host,pos))else{return;};
     let block = target.block;
     let Some(state) = model.palette.get(block as usize).cloned() else {
         return;
     };
     // 触距只有 4.5 格，扫描半径 5 就够；速度与原版按住右键一致（每 4 tick 放 1 格）
     let tick_now = TICK_NO.load(Ordering::Relaxed);
-    if credit_now==0 || lock(&AUTO_PENDING).iter().any(|(_,world,_,_)|*world==pos) {return;}
+    if credit_now==0 || lock(&AUTO_PENDING).iter().any(|(_,world,_,_,_)|*world==pos) {return;}
     let cells=vec![(pos,0)];
     let coords=format!("F|{},{},{}",pos[0],pos[1],pos[2]);
     let req = crate::bridge::Request {
@@ -2211,7 +2272,7 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
                 (p[1] - origin[1]).clamp(0, u16::MAX as i32) as u16,
                 (p[2] - origin[2]).clamp(0, u16::MAX as i32) as u16,
             );
-            pending.push((local, *p, block, tick_now));
+            pending.push((local, *p, block, tick_now,before));
         }
     }
 }
@@ -2818,7 +2879,7 @@ pub fn interaction_triggered(host:&mut dyn ClientHost,event: &mut InteractionKey
             let (eye,yaw,pitch)=strict_view(host)?;
             let matches=vec![true;model.palette.len()];
             raycast_ghost_for_auto(host,&model,origin,eye,yaw,pitch,&matches,ui.slice(&model),AUTO_REACH)
-                .filter(|t|easy_visible(host,*t,eye))
+                .filter(|t|easy_visible(host,&model,*t,eye))
         })();
         *lock(&EASY_HOLD)=Some(target.is_some());
         *lock(&EASY_PICK_SENT)=None;
