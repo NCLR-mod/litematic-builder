@@ -244,6 +244,7 @@ enum Screen {
     Auto,
     Save,
     Replace,
+    Verifier,
 }
 
 impl Ui {
@@ -669,11 +670,110 @@ struct Verify {
     extra: u32,
     unchecked: u32,
     done: bool,
-    samples: Vec<String>,
-    /// 校验发现的问题格（本地坐标，kind: 0 缺 1 错方块 2 多 3 错状态），供世界内高亮
-    cells: Vec<(i32, i32, i32, u8)>,
+    origin:[i32;3],
+    results:VerifyResults,
+    filter:VerifyFilter,
+    page:usize,
 }
 static VERIFY: Mutex<Option<Verify>> = Mutex::new(None);
+
+const VERIFY_GROUPS_PER_KIND:usize=128;
+const VERIFY_MARKER_LIMIT:usize=300;
+const VERIFY_CHUNK_RADIUS:i32=4;
+type VerifyPos=[u16;3];
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum VerifyFilter { All, Kind(u8), Pair(u16) }
+#[derive(Default)]
+struct VerifyMarkers { buckets:BTreeMap<[i32;3],Vec<VerifyPos>> }
+impl VerifyMarkers {
+    fn add(&mut self,pos:VerifyPos) {
+        let key=pos.map(|v|i32::from(v)/16);
+        self.buckets.entry(key).or_default().push(pos);
+    }
+    fn first(&self)->Option<VerifyPos>{self.buckets.values().find_map(|v|v.first().copied())}
+    fn nearby(&self,origin:[i32;3],cam:[f64;3],slice:RenderSlice,limit:usize)->Vec<VerifyPos>{
+        if limit==0||self.buckets.is_empty()||cam.iter().any(|v|!v.is_finite()){return Vec::new()}
+        let center:[i32;3]=std::array::from_fn(|i|((cam[i]-f64::from(origin[i]))/16.).floor() as i32);
+        let mut candidates=Vec::new();
+        for dx in -VERIFY_CHUNK_RADIUS..=VERIFY_CHUNK_RADIUS {
+          for dy in -VERIFY_CHUNK_RADIUS..=VERIFY_CHUNK_RADIUS {
+            for dz in -VERIFY_CHUNK_RADIUS..=VERIFY_CHUNK_RADIUS {
+              let key=[center[0].saturating_add(dx),center[1].saturating_add(dy),center[2].saturating_add(dz)];
+              let lo=i64::from(key[slice.axis])*16;
+              if lo+15<slice.min as i64||lo>slice.max as i64{continue}
+              if let Some(cells)=self.buckets.get(&key) {candidates.push((dx*dx+dy*dy+dz*dz,key,cells));}
+            }
+          }
+        }
+        candidates.sort_unstable_by_key(|(d,key,_)|(*d,*key));
+        let mut picked=Vec::with_capacity(limit);
+        for (_,_,cells) in candidates {
+            for &p in cells {
+                if !slice.contains(p[0] as usize,p[1] as usize,p[2] as usize){continue}
+                picked.push(p);
+                if picked.len()==limit{return picked}
+            }
+        }
+        picked
+    }
+}
+struct VerifyGroup { kind:u8, expected:String, actual:String, count:u32, markers:VerifyMarkers }
+struct VerifyResults {
+    categories:[VerifyMarkers;4],
+    groups:Vec<VerifyGroup>,
+    lookup:[HashMap<String,HashMap<String,u16>>;4],
+    tracked:[usize;4],
+    ungrouped:[u32;4],
+}
+impl Default for VerifyResults {
+    fn default()->Self{Self{categories:std::array::from_fn(|_|VerifyMarkers::default()),groups:Vec::new(),lookup:std::array::from_fn(|_|HashMap::new()),tracked:[0;4],ungrouped:[0;4]}}
+}
+impl VerifyResults {
+    fn record(&mut self,kind:u8,pos:VerifyPos,expected:&str,actual:Option<&str>){
+        let k=kind as usize;
+        if k>=4{return}
+        self.categories[k].add(pos);
+        // Unknown state strings cannot be called an exact mismatch pair.
+        let Some(actual)=actual.filter(|a|a.len()<=512&&expected.len()<=512&&!a.is_empty()&&!expected.is_empty())else{self.ungrouped[k]+=1;return};
+        let found=self.lookup[k].get(expected).and_then(|a|a.get(actual)).copied();
+        let id=if let Some(id)=found{id}else{
+            if self.tracked[k]>=VERIFY_GROUPS_PER_KIND{self.ungrouped[k]+=1;return}
+            let id=self.groups.len() as u16;
+            self.lookup[k].entry(expected.to_owned()).or_default().insert(actual.to_owned(),id);
+            self.groups.push(VerifyGroup{kind,expected:expected.to_owned(),actual:actual.to_owned(),count:0,markers:VerifyMarkers::default()});
+            self.tracked[k]+=1;id
+        };
+        let group=&mut self.groups[id as usize];group.count+=1;group.markers.add(pos);
+    }
+    fn kind_of(&self,filter:VerifyFilter)->Option<u8>{match filter{VerifyFilter::All=>None,VerifyFilter::Kind(k) if k<4=>Some(k),VerifyFilter::Pair(i)=>self.groups.get(i as usize).map(|g|g.kind),_=>None}}
+    fn listing(&self,filter:VerifyFilter)->Vec<u16>{
+        let kind=self.kind_of(filter);
+        self.groups.iter().enumerate().filter(|(_,g)|kind.is_none_or(|k|k==g.kind)).map(|(i,_)|i as u16).collect()
+    }
+    fn markers(&self,filter:VerifyFilter,origin:[i32;3],cam:[f64;3],slice:RenderSlice)->Vec<(VerifyPos,u8)>{
+        match filter {
+            VerifyFilter::Pair(i)=>self.groups.get(i as usize).map(|g|g.markers.nearby(origin,cam,slice,VERIFY_MARKER_LIMIT).into_iter().map(|p|(p,g.kind)).collect()).unwrap_or_default(),
+            VerifyFilter::Kind(k)=>self.categories.get(k as usize).map(|b|b.nearby(origin,cam,slice,VERIFY_MARKER_LIMIT).into_iter().map(|p|(p,k)).collect()).unwrap_or_default(),
+            VerifyFilter::All=>{
+                let per=VERIFY_MARKER_LIMIT/4;
+                let sets:[Vec<VerifyPos>;4]=std::array::from_fn(|k|self.categories[k].nearby(origin,cam,slice,VERIFY_MARKER_LIMIT));
+                let mut out=Vec::with_capacity(VERIFY_MARKER_LIMIT);
+                let mut seen=[0usize;4];
+                for k in 0..4{for &p in sets[k].iter().take(per){out.push((p,k as u8));seen[k]+=1;}}
+                while out.len()<VERIFY_MARKER_LIMIT {
+                    let before=out.len();
+                    for k in 0..4{
+                        if out.len()==VERIFY_MARKER_LIMIT{break}
+                        if let Some(&p)=sets[k].get(seen[k]){out.push((p,k as u8));seen[k]+=1;}
+                    }
+                    if before==out.len(){break}
+                }
+                out
+            }
+        }
+    }
+}
+
 
 /// 客户端本地保存建筑：按世界坐标 XYZ 逐格读取（只读取已加载区块），
 /// 分 tick 扫描后写成标准 .litematic，放到 schematics 目录；不依赖服务端模组。
@@ -744,6 +844,7 @@ enum MainBtn {
     ToolMode,
     UnloadBlueprint,
     Materials,
+    Verifier,
     Layer,
     Auto,
     SaveWorld,
@@ -758,6 +859,9 @@ enum Target {
     MainPage(u8),
     ConfigTab(u8),
     ConfigToggle(u8),
+    VerifyStart,
+    VerifyFilter(VerifyFilter),
+    VerifyPage(usize),
     /// 文件列表第几个文件（整表下标）
     Row(usize),
     Page(i32),
@@ -2957,25 +3061,18 @@ pub fn submit(host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) 
     }
 
     }else{*lock(&PREVIEW_STAT)=(0,0);}
-    // Four original material error classes, with the same bounded local markers.
+    if !quads.is_empty() {let _=event.draw.quads(&quads);}
+    // Independent bounded marker budget; full ghost geometry cannot starve errors.
     if ui.show_verifier && let Some(v) = lock(&VERIFY).as_ref() {
-        for &(lx, ly, lz, kind) in v.cells.iter().take(300) {
-            if lx < 0 || ly < 0 || lz < 0 || !slice.contains(lx as usize,ly as usize,lz as usize) { continue; }
-            let (rgb,overlay_alpha)=verifier_color(kind,ui.original_colors);
-            let b = GhostBox {
-                x: lx as u16,
-                z: lz as u16,
-                len: 1,
-                y0: ly as u16,
-                y1: ly as u16 + 1,
-                block: 0,
-            };
-            push_box(&mut quads, &b, origin, camera, rgb, overlay_alpha, WorldDepth::ThroughWalls);
+        if origin==v.origin {
+            let mut highlights=Vec::new();
+            for (pos,kind) in v.results.markers(v.filter,origin,camera,slice) {
+                let (rgb,overlay_alpha)=verifier_color(kind,ui.original_colors);
+                let b=GhostBox{x:pos[0],z:pos[2],len:1,y0:pos[1],y1:pos[1]+1,block:0};
+                push_box(&mut highlights,&b,origin,camera,rgb,overlay_alpha,WorldDepth::ThroughWalls);
+            }
+            if !highlights.is_empty(){let _=event.draw.quads(&highlights);}
         }
-    }
-
-    if !quads.is_empty() {
-        let _ = event.draw.quads(&quads);
     }
 
     if !ui.show_outline{return}
@@ -3786,6 +3883,7 @@ fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext) {
         ),
         Screen::Placement => draw_placement(draw, width, height, &ui, &mut hits),
         Screen::Materials => draw_materials(host, draw, width, height, &ui, &mut hits),
+        Screen::Verifier => draw_verifier(draw,width,height,&ui,&mut hits),
         Screen::Layer => draw_layer(host, draw, width, height, &ui, &mut hits),
         Screen::Auto => draw_auto(draw, width, height, &ui, &mut hits),
         Screen::Save => draw_save(host, draw, width, height, &ui, &mut hits),
@@ -3977,6 +4075,7 @@ fn draw_main(_host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, hei
         (Target::Main(MainBtn::Loaded),"已加载蓝图"),
         (Target::Main(MainBtn::PlacementConfig),"原理图放置"),
         (Target::Main(MainBtn::Materials),"材料清单"),
+        (Target::Main(MainBtn::Verifier),"原理图校验器"),
         (Target::Main(MainBtn::RegionEditor),"区域选择编辑"),
         (Target::Main(MainBtn::SelectionBrowser),"区域选择列表"),
         (Target::Main(MainBtn::Config),"配置菜单"),
@@ -4836,6 +4935,98 @@ fn draw_placement(draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, 
     draw.text(&fitted, [x, height - 22.0], 0xFFA8A8A8, true);
 }
 
+fn verifier_kind_label(k:u8)->&'static str{match k{0=>"缺失方块",1=>"错误方块",2=>"多余方块",_=>"错误状态"}}
+fn verifier_text(draw:&mut dyn DrawContext,text:&str,x:f32,y:f32,w:f32,color:u32){
+    let fitted=cut(draw,text,w);draw.text(&fitted,[x,y],color,true);
+}
+fn verifier_layout(width:f32,height:f32)->(f32,f32,f32,f32,usize,f32){
+    let safe=(width*0.56).min(430.).max(35.);
+    let bh=if height<150.{12.}else if height<170.{15.}else if height<200.{16.}else{21.};
+    let step=bh+3.;
+    let top=33.+step+13.+3.*step+1.;
+    let nav=(height-bh-4.).max(top);
+    let available=(nav-top).max(0.);
+    let detail=if width-safe-12.<65.&&available>=3.*step{39.}else{0.};
+    let rows=((available-detail-2.).max(0.)/step).floor() as usize;
+    (safe,bh,top,nav,rows,detail)
+}
+fn draw_verifier(draw:&mut dyn DrawContext,width:f32,height:f32,ui:&Ui,hits:&mut Vec<(Target,[f32;4])>){
+    screen_title(draw,width,"原理图校验器","返回主菜单",hits);
+    let (safe,bh,top,nav_y,rows,detail_lines)=verifier_layout(width,height);
+    let x=6.;let w=(safe-x*2.).max(12.);
+    let row_h=bh+3.;
+    let guard=lock(&VERIFY);
+    let current=guard.as_ref();
+    draw_touch_buttons(draw,x,33.,w,bh,&[
+        (Target::VerifyStart,if current.is_some(){"重新校验".into()}else{"开始校验".into()}),
+        (Target::Close,"返回游戏".into()),
+    ],hits);
+    let mut y=33.+row_h;
+    let Some(v)=current else{verifier_text(draw,"加载蓝图后开始逐格校验",x,y,w,DIM);return};
+    let status=if v.done{format!("已校验 {} 格 · 未检查 {}",v.cursor,v.unchecked)}else{format!("校验中 {}/{} · 未检查 {}",v.cursor,v.volume,v.unchecked)};
+    verifier_text(draw,&status,x,y,w,if v.unchecked>0{MISS}else{TEXT});y+=13.;
+    let counts=[v.missing,v.wrong_block,v.extra,v.wrong_state];
+    let selected_kind=v.results.kind_of(v.filter);
+    let label=if v.filter==VerifyFilter::All{"✓ 全部".to_owned()}else{"全部错误".to_owned()};
+    draw_touch_buttons(draw,x,y,w,bh,&[(Target::VerifyFilter(VerifyFilter::All),label),(Target::ConfigToggle(1),if ui.show_verifier{"高亮：开".into()}else{"高亮：关".into()})],hits);y+=row_h;
+    for row in 0..2 {
+        let list:Vec<_>=(0..2).map(|col|{
+            let k=(row*2+col) as u8;
+            (Target::VerifyFilter(VerifyFilter::Kind(k)),format!("{}{} {}",if selected_kind==Some(k){"✓ "}else{""},verifier_kind_label(k),counts[k as usize]))
+        }).collect();
+        let first=hits.len();
+        draw_touch_buttons(draw,x,y,w,bh,&list,hits);
+        for (target,rect) in &hits[first..]{
+            if let Target::VerifyFilter(VerifyFilter::Kind(k))=target {
+                let (rgb,_)=verifier_color(*k,ui.original_colors);
+                draw.fill([rect[0]+1.,rect[1]+2.,2.,(rect[3]-4.).max(1.)],0xff000000|rgb);
+            }
+        }
+        y+=row_h;
+    }
+    let ids=v.results.listing(v.filter);
+    let right=(width-safe-12.).max(0.);
+    let detail_x=safe+6.;
+    let compact=right<65.;
+    let list_end=(nav_y-detail_lines-2.).max(top);
+    let page_size=rows.max(1);
+    let last_page=ids.len().saturating_sub(1)/page_size*page_size;
+    let offset=v.page.min(last_page)/page_size*page_size;
+    for (row,id) in ids.iter().skip(offset).take(rows).enumerate(){
+        let Some(g)=v.results.groups.get(*id as usize)else{continue};
+        let expected=g.expected.strip_prefix("minecraft:").unwrap_or(&g.expected);
+        let actual=g.actual.strip_prefix("minecraft:").unwrap_or(&g.actual);
+        let label=format!("{}{} {}→{}",if v.filter==VerifyFilter::Pair(*id){"✓ "}else{""},g.count,expected,actual);
+        let rect=[x,top+row as f32*row_h,w,bh];
+        let fitted=cut(draw,&label,w-8.);
+        let _=draw.widget_button(rect,&Text::literal(fitted),true,hover(rect)||v.filter==VerifyFilter::Pair(*id));
+        let (rgb,_)=verifier_color(g.kind,ui.original_colors);
+        draw.fill([rect[0]+1.,rect[1]+2.,2.,(rect[3]-4.).max(1.)],0xff000000|rgb);
+        hits.push((Target::VerifyFilter(VerifyFilter::Pair(*id)),rect));
+    }
+    if rows>0&&nav_y+bh<=height {
+        draw_touch_buttons(draw,x,nav_y,w,bh,&[
+            (Target::VerifyPage(offset.saturating_sub(page_size)),"◀ 上页".into()),
+            (Target::VerifyPage((offset+page_size).min(last_page)),format!("下页 ▶ {}/{}",offset/page_size+1,last_page/page_size+1)),
+        ],hits);
+    }
+    let mut details=Vec::new();
+    if let VerifyFilter::Pair(id)=v.filter {
+        if let Some(g)=v.results.groups.get(id as usize){
+            details.push(format!("{} · {} 格",verifier_kind_label(g.kind),g.count));
+            details.push(format!("应为 {}",g.expected));
+            details.push(format!("实为 {}",g.actual));
+            if let Some(pos)=g.markers.first(){details.push(format!("例：X {} Y {} Z {}",v.origin[0].saturating_add(i32::from(pos[0])),v.origin[1].saturating_add(i32::from(pos[1])),v.origin[2].saturating_add(i32::from(pos[2]))));}
+        }
+    }else{details.push("点击分类或具体错误对单独高亮".into());details.push(format!("已分组 {} 类",ids.len()));}
+    let overflow=match selected_kind{Some(k)=>v.results.ungrouped[k as usize],None=>v.results.ungrouped.iter().sum()};
+    if overflow>0{details.push(format!("{} 格未分组（仍可按分类高亮）",overflow));}
+    details.push("附近区块，最多300个高亮".into());
+    if ui.layer_mode!=LayerMode::All{details.push("高亮受当前渲染层限制".into());}
+    let (dx,dy,dw,max_lines)=if compact{(x,list_end,w,(detail_lines/13.)as usize)}else{(detail_x,57.,right,((height-62.)/13.).max(0.)as usize)};
+    for (i,line) in details.iter().take(max_lines).enumerate(){let y=dy+i as f32*13.;if y+10.<height{verifier_text(draw,line,dx,y,dw,DIM);}}
+}
+
 fn draw_config(draw:&mut dyn DrawContext,width:f32,height:f32,ui:&Ui,hits:&mut Vec<(Target,[f32;4])>){
  screen_title(draw,width,"配置菜单","返回主菜单",hits);
  let x=(width*0.045).clamp(6.,14.);let w=(width-2.*x).max(1.);
@@ -5361,6 +5552,16 @@ fn act(host: &mut dyn ClientHost, target: Target) {
             let mut guard=lock(&UI);let ui=guard.get_or_insert_with(Ui::default);
             match n{0=>{ui.show_blocks=!ui.show_blocks;clear_easy_hold();},1=>ui.show_verifier=!ui.show_verifier,2=>ui.show_outline=!ui.show_outline,3=>ui.show_info=!ui.show_info,4=>ui.show_material_hud=!ui.show_material_hud,5=>ui.original_colors=!ui.original_colors,_=>{}}
         }
+        Target::VerifyStart=>start_verify(host),
+        Target::VerifyFilter(filter)=>{
+            let mut g=lock(&VERIFY);
+            if let Some(v)=g.as_mut() {
+                let valid=match filter {VerifyFilter::All=>true,VerifyFilter::Kind(k)=>k<4,VerifyFilter::Pair(i)=>v.results.groups.get(i as usize).is_some()};
+                if valid {if v.results.kind_of(v.filter)!=v.results.kind_of(filter){v.page=0;}v.filter=filter;}
+                if valid&&filter!=VerifyFilter::All{drop(g);if let Some(ui)=lock(&UI).as_mut(){ui.show_verifier=true;}}
+            }
+        }
+        Target::VerifyPage(page)=>{if let Some(v)=lock(&VERIFY).as_mut(){v.page=page.min(v.results.groups.len());}}
         Target::Refresh => {
             WANT_LIST.store(true, Ordering::Relaxed);
             set_status("已刷新投影文件列表", false);
@@ -5796,6 +5997,7 @@ fn act(host: &mut dyn ClientHost, target: Target) {
                     }
                 }
             }
+            MainBtn::Verifier => set_screen(Screen::Verifier),
             MainBtn::QuickBuild => {
                 // 走和一键搭建相同的处理
                 act(host, Target::QuickBuild);
@@ -5974,7 +6176,7 @@ fn act(host: &mut dyn ClientHost, target: Target) {
                 drop(m);
                 reapply_transform(host);
             }
-            Btn::Verify => start_verify(host),
+            Btn::Verify => {start_verify(host);set_screen(Screen::Verifier);},
         },
     }
     let _ = current_screen;
@@ -6008,11 +6210,7 @@ fn verify_summary() -> Option<String> {
     let v = guard.as_ref()?;
     let prefix = if v.done { "校验结束".to_string() }
         else {format!("校验中 {}%",v.cursor*100/v.volume.max(1))};
-    let mut summary = format!("{prefix}：缺失 {}，错方块 {}，错状态 {}，多余 {}，未检查 {}",v.missing,v.wrong_block,v.wrong_state,v.extra,v.unchecked);
-    if v.done {
-        if let Some(sample)=v.samples.first(){summary.push_str(&format!("；例：{sample}"));}
-    }
-    Some(summary)
+    Some(format!("{prefix}：缺失 {}，错方块 {}，错状态 {}，多余 {}，未检查 {}",v.missing,v.wrong_block,v.wrong_state,v.extra,v.unchecked))
 }
 
 fn start_verify(host: &dyn ClientHost) {
@@ -6021,18 +6219,14 @@ fn start_verify(host: &dyn ClientHost) {
         return;
     };
     let volume = (model.size[0].max(0) as i64) * (model.size[1].max(0) as i64) * (model.size[2].max(0) as i64);
-    if volume <= 0 || volume > 600_000 || model.total > 200_000 {
+    if volume <= 0 || volume > 600_000 || model.total > 200_000 || model.size.iter().any(|&n|n>u16::MAX as i32) {
         set_status("投影太大（超过 60 万格或 20 万非空气方块），暂不支持逐格校验", true);
         return;
     }
-    let Some(mut origin) = current_origin(host, &model) else {
+    let Some(origin) = current_origin(host, &model) else {
         set_status("先设置落点再校验", true);
         return;
     };
-    if !model.layers.is_empty() {
-        // 空层也可能有世界方块，origin 按模型底面即可
-        let _ = &mut origin;
-    }
     let mut expected = HashMap::new();
     for (y, layer) in model.layers.iter().enumerate() {
         for run in layer {
@@ -6052,8 +6246,10 @@ fn start_verify(host: &dyn ClientHost) {
         extra: 0,
         unchecked: 0,
         done: false,
-        samples: Vec::new(),
-        cells: Vec::new(),
+        origin,
+        results:VerifyResults::default(),
+        filter:VerifyFilter::All,
+        page:0,
     });
     set_status("开始校验：逐 tick 比对虚影与实际方块…", false);
 }
@@ -6248,6 +6444,7 @@ fn verify_tick(host: &dyn ClientHost) {
     if v.done { return; }
     let Some(model) = lock(&MODEL).clone() else { *guard = None; return; };
     let Some(origin) = *lock(&ORIGIN) else { return; };
+    if origin!=v.origin{*guard=None;return}
     let Some(player) = host.local_player() else { return };
     let Some(level) = player.entity().level(host) else { return };
     let sx = model.size[0].max(1) as usize;
@@ -6272,20 +6469,19 @@ fn verify_tick(host: &dyn ClientHost) {
                 let want = model.palette.get(block as usize).map(String::as_str).unwrap_or("");
                 let expected = host.block_state_id(want);
                 if expected.is_none(){v.unchecked+=1;continue;}
-                let actual_text = host.block_state_string(actual).unwrap_or(actual_name.clone());
                 let expected=expected.unwrap();
                 if let Some(kind)=verification_kind(actual,expected,actual.block(),expected.block(),actual_air){
-                    let label=match kind{0=>{v.missing+=1;"缺"},3=>{v.wrong_state+=1;"错状态"},_=>{v.wrong_block+=1;"错方块"}};
-                    if v.cells.len()<400{v.cells.push((lx,ly,lz,kind));}
-                    if v.samples.len()<6{v.samples.push(format!("{label} {} {} {} 应为 {} 实为 {}",pos[0],pos[1],pos[2],want,actual_text));}
+                    match kind{0=>v.missing+=1,3=>v.wrong_state+=1,_=>v.wrong_block+=1}
+                    let actual_text=if actual_air{Some("minecraft:air".to_owned())}else{host.block_state_string(actual)};
+                    v.results.record(kind,[lx as u16,ly as u16,lz as u16],want,actual_text.as_deref());
                 }
 
             }
             None => {
                 if !actual_air {
                     v.extra += 1;
-                    if v.cells.len() < 400 { v.cells.push((lx, ly, lz, 2)); }
-                    if v.samples.len() < 6 { v.samples.push(format!("多 {} {} {} 实为 {}", pos[0], pos[1], pos[2], actual_name)); }
+                    let actual_text=host.block_state_string(actual);
+                    v.results.record(2,[lx as u16,ly as u16,lz as u16],"minecraft:air",actual_text.as_deref());
                 }
             }
         }
@@ -6401,6 +6597,36 @@ fn original_config_preferences_roundtrip_without_arming_placement(){
  assert_eq!(verifier_color(3,true),(0xFF9010,0x4C));
 }
 
+#[cfg(test)]
+#[test]fn verifier_page_fits_touch_layout_and_far_errors_remain_indexed(){
+ for (w,h) in [(240.,160.),(320.,180.),(400.,224.),(640.,360.)]{
+  let (safe,bh,top,nav,rows,_)=verifier_layout(w,h);
+  assert!(safe<=w*0.56+0.001&&rows>=1&&nav+bh<=h&&top+rows as f32*(bh+3.)<=nav);
+ }
+ let mut a=VerifyMarkers::default();
+ for i in 0..900u16{a.add([i%32,i/32,0]);}
+ a.add([1000,5,4]);let slice=RenderSlice::new([1024,32,16],1,LayerMode::Single,5,5);
+ assert_eq!(a.nearby([0;3],[1000.,5.,4.],slice,300),vec![[1000,5,4]]);
+}
+#[cfg(test)]
+#[test]fn verifier_filters_exact_pairs_and_keeps_rare_categories(){
+ let mut v=VerifyResults::default();
+ for x in 0..400u16{v.record(0,[x%32,x/32,0],"minecraft:stone",Some("minecraft:air"));}
+ v.record(3,[5,1,2],"minecraft:stairs[facing=north]",Some("minecraft:stairs[facing=east]"));
+ v.record(3,[6,1,2],"minecraft:stairs[facing=north]",Some("minecraft:stairs[facing=west]"));
+ v.record(2,[7,1,2],"minecraft:air",Some("minecraft:dirt"));
+ let slice=RenderSlice::new([32,16,16],1,LayerMode::All,0,0);
+ let all=v.markers(VerifyFilter::All,[0;3],[0.;3],slice);
+ assert_eq!(all.len(),300);assert!(all.iter().any(|(p,k)|*k==3&&*p==[5,1,2]));assert!(all.iter().any(|(_,k)|*k==2));
+ assert_eq!(v.markers(VerifyFilter::Pair(1),[0;3],[0.;3],slice),vec![([5,1,2],3)]);
+ assert_eq!(v.listing(VerifyFilter::Kind(3)),vec![1,2]);
+ assert_eq!(v.markers(VerifyFilter::Kind(3),[0;3],[0.;3],slice).len(),2);
+ let clipped=RenderSlice::new([32,16,16],1,LayerMode::Single,2,2);assert!(v.markers(VerifyFilter::Kind(3),[0;3],[0.;3],clipped).is_empty());
+ let mut z=VerifyResults::default();
+ for i in 0..(VERIFY_GROUPS_PER_KIND+2){z.record(1,[i as u16,0,0],&format!("want{i}"),Some("same"));}
+ z.record(1,[0,1,0],"unknown",None);assert_eq!(z.groups.len(),VERIFY_GROUPS_PER_KIND);assert_eq!(z.ungrouped[1],3);
+ assert_eq!(z.categories[1].buckets.values().map(Vec::len).sum::<usize>(),VERIFY_GROUPS_PER_KIND+3);
+}
 #[cfg(test)]
 #[test]fn verifier_distinguishes_wrong_block_and_wrong_state(){
  assert_eq!(verification_kind(("stairs","north"),("stairs","north"),"stairs","stairs",false),None);

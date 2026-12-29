@@ -1,7 +1,7 @@
 id = "litematic_builder"
 name = "投影搭建器"
-version = "0.27.60"
-description = "0.27.60：按世界与维度保存三轴渲染范围，重载与旋转保留分层设置。"
+version = "0.27.61"
+description = "0.27.61：恢复独立原理图校验器、分类与精确方块状态对选择、分区高亮。"
 
 
 authors = ["NCLR community"]
@@ -11,5 +11,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 256
 
 [wasm]
-sha512 = "6f971a1902240dc794df013496f640ce57f4595dd025b466b377b5463118a2d25472925fe91cfbb42ea54d77d1b997dfedeb9238a973be597e50a16ac1cc5eab"
+sha512 = "91d8fdf5284d91e682f52baea0cbfe5435b4aace6033d74e5e4661d5d9f99d476d5e87c59605c9801a260db3fdfc7cb4bbe9d9dd04e4126470c3d74be7cc6c47"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
