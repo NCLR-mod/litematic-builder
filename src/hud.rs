@@ -179,7 +179,8 @@ pub fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext) {
     let [w, h] = draw.size();
     *GUI.lock().unwrap() = [w, h];
     // 调整投影位置期间，右侧位置让给调整面板，材料清单暂时隐藏
-    if crate::client::spirit_active() {
+    if crate::client::spirit_active() || !crate::client::material_hud_enabled() {
+        *GESTURE.lock().unwrap()=Gesture::None;
         *RECT.lock().unwrap() = [0.0; 4];
         return;
     }
@@ -460,6 +461,7 @@ fn scroll_by(delta_rows: f32) {
 
 /// 手指：落在面板上的那根被面板接管——标题条按住拖动位置（轻点折叠/展开），列表上下滑动翻材料
 pub fn touch(event: &mut TouchInputEvent) -> Flow {
+    if !crate::client::material_hud_enabled(){return Flow::Continue;}
     let [w, h] = *GUI.lock().unwrap();
     let rect = *RECT.lock().unwrap();
     if w <= 0.0 || h <= 0.0 || rect[2] <= 0.0 {
@@ -545,6 +547,7 @@ pub fn touch(event: &mut TouchInputEvent) -> Flow {
 
 /// 滚轮：在面板上滚就滚列表，不改快捷栏
 pub fn wheel(event: &mut MouseScrollingEvent) -> Flow {
+    if !crate::client::material_hud_enabled(){return Flow::Continue;}
     if RECT.lock().unwrap()[2] <= 0.0 {
         return Flow::Continue;
     }

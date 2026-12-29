@@ -177,6 +177,14 @@ struct Ui {
     layer_axis: usize,
     layer_end: usize,
     preview: bool,
+    config_tab: u8,
+    layer_from_config:bool,
+    show_blocks:bool,
+    show_verifier:bool,
+    show_outline:bool,
+    show_info:bool,
+    show_material_hud:bool,
+    original_colors:bool,
     /// 0=关（只显示左上角按钮），其余是当前全屏页面
     screen: Screen,
     /// 选区模式按钮的显示状态：0 简易 / 1 高级
@@ -256,6 +264,7 @@ impl Default for Ui {
             layer_axis: 1,
             layer_end: 0,
             preview: true,
+            config_tab:0,layer_from_config:false,show_blocks:true,show_verifier:true,show_outline:true,show_info:true,show_material_hud:true,original_colors:true,
             screen: Screen::Closed,
             selection_advanced: false,
             alpha_slot: 1,
@@ -653,12 +662,13 @@ struct Verify {
     cursor: usize,
     volume: usize,
     missing: u32,
-    wrong: u32,
+    wrong_block: u32,
+    wrong_state: u32,
     extra: u32,
     unchecked: u32,
     done: bool,
     samples: Vec<String>,
-    /// 校验发现的问题格（本地坐标，kind: 0 缺 1 错 2 多），供世界内高亮
+    /// 校验发现的问题格（本地坐标，kind: 0 缺 1 错方块 2 多 3 错状态），供世界内高亮
     cells: Vec<(i32, i32, i32, u8)>,
 }
 static VERIFY: Mutex<Option<Verify>> = Mutex::new(None);
@@ -744,6 +754,8 @@ enum Target {
     Button(Btn),
     Main(MainBtn),
     MainPage(u8),
+    ConfigTab(u8),
+    ConfigToggle(u8),
     /// 文件列表第几个文件（整表下标）
     Row(usize),
     Page(i32),
@@ -1949,7 +1961,7 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
         clear_easy_hold();return;
     }
     let ui = lock(&UI).clone().unwrap_or_default();
-    if ui.screen != Screen::Closed || !ui.preview || !ui.auto_place || !host.playing() {
+    if ui.screen != Screen::Closed || !ui.preview || !ui.show_blocks || !ui.auto_place || !host.playing() {
         clear_easy_hold();return;
     }
     if ui.auto_use_hold {
@@ -2153,7 +2165,7 @@ pub fn tick(host: &mut dyn ClientHost) {
     TICK_NO.fetch_add(1, Ordering::Relaxed);
 
     if !LAYOUT_LOADED.swap(true, Ordering::Relaxed) {
-        load_ui_layout(host);
+        load_ui_layout(host);load_view_prefs(host);
     }
     if LAYOUT_DIRTY.swap(false, Ordering::Relaxed)
         && let Some(p) = *lock(&TAB_POS)
@@ -2165,6 +2177,7 @@ pub fn tick(host: &mut dyn ClientHost) {
     }
 
     let tick_no = TICK_NO.load(Ordering::Relaxed);
+    if tick_no%20==0{save_view_prefs(host);}
     // 自动卸载回执：先本地退出灵魂出窍并恢复镜头，再确认服务端清理活动投影
     if AUTO_UNLOAD_HAD_SPIRIT.swap(false, Ordering::Relaxed) {
         let _ = leave_spirit_camera(host, true);
@@ -2598,7 +2611,7 @@ pub fn interaction_triggered(host:&mut dyn ClientHost,event: &mut InteractionKey
     // proceed; do not arm just by moving the view during that hold.
     if event.key!=InteractionKey::Use{return Flow::Continue}
     let ui=lock(&UI).clone().unwrap_or_default();
-    if !ui.auto_place||!ui.auto_use_hold||ui.screen!=Screen::Closed||!ui.preview||!host.playing(){return Flow::Continue}
+    if !ui.auto_place||!ui.auto_use_hold||ui.screen!=Screen::Closed||!ui.preview||!ui.show_blocks||!host.playing(){return Flow::Continue}
     if event.attempt==InteractionAttempt::Press {
         let target=(||{
             let model=lock(&MODEL).clone()?;
@@ -2892,6 +2905,7 @@ pub fn submit(host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) 
 
     // 有原版贴图的方块：引擎每帧实例上限 16384，小投影全部显示；超大型投影按离相机最近
     // 动态选满 15500 格（不再全图隔格抽稀，移动视角后自动换到新区域），组顺序保持稳定不闪烁。
+    if ui.show_blocks{
     ensure_preview_selection(&model, origin, camera, slice);
     {
         let select_guard = lock(&PREVIEW_SELECT);
@@ -2938,11 +2952,12 @@ pub fn submit(host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) 
         }
     }
 
-    // 校验结果高亮：缺=红、错=橙、多=蓝，透视绘制的小方块（最多 300 个，避免超预算）
-    if let Some(v) = lock(&VERIFY).as_ref() {
+    }else{*lock(&PREVIEW_STAT)=(0,0);}
+    // Four original material error classes, with the same bounded local markers.
+    if ui.show_verifier && let Some(v) = lock(&VERIFY).as_ref() {
         for &(lx, ly, lz, kind) in v.cells.iter().take(300) {
             if lx < 0 || ly < 0 || lz < 0 || !slice.contains(lx as usize,ly as usize,lz as usize) { continue; }
-            let rgb = match kind { 0 => 0xFF4040, 1 => 0xFFA000, _ => 0x40A0FF };
+            let (rgb,overlay_alpha)=verifier_color(kind,ui.original_colors);
             let b = GhostBox {
                 x: lx as u16,
                 z: lz as u16,
@@ -2951,7 +2966,7 @@ pub fn submit(host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) 
                 y1: ly as u16 + 1,
                 block: 0,
             };
-            push_box(&mut quads, &b, origin, camera, rgb, 0xB0, WorldDepth::ThroughWalls);
+            push_box(&mut quads, &b, origin, camera, rgb, overlay_alpha, WorldDepth::ThroughWalls);
         }
     }
 
@@ -2959,6 +2974,7 @@ pub fn submit(host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) 
         let _ = event.draw.quads(&quads);
     }
 
+    if !ui.show_outline{return}
     // 整栋包围盒 + 当前层外框，方便判断落点对不对
     let mut lines: Vec<WorldLine> = Vec::new();
     let (x0, z0) = (origin[0] as f64, origin[2] as f64);
@@ -3411,19 +3427,20 @@ fn draw_ghost_strip(
     draw: &mut dyn DrawContext,
     model: &Model,
     block: u16,
-    _width: f32,
+    width: f32,
     height: f32,
     _auto_place: bool,
 ) {
-    let (name, base, _) = ghost_text(host, model, block);
+    let (name, base, props) = ghost_text(host, model, block);
     let key = crate::hud::resolve_key_pub(host, &base);
     let icon_w = if key.is_some() { 14.0 } else { 0.0 };
-    let text_w = draw.text_width(&name);
-    const MARGIN: f32 = 5.0;
-    let w = text_w + icon_w + MARGIN * 2.0;
-    let h = 16.0;
-    let x = 8.0;
-    let y = (height - 38.0).max(8.0);
+    let detail=if props.is_empty(){base.clone()}else{props};
+    let text_w=draw.text_width(&name).max(draw.text_width(&detail));
+    const MARGIN:f32=5.;
+    let w=(text_w+icon_w+MARGIN*2.).min((width-16.).max(8.));
+    let h=29.;
+    let x=8.;
+    let y=(height-51.).max(8.);
     draw.fill([x, y, w, h], 0xB0100010);
     draw.fill([x, y, w, 1.0], 0x885000FF);
     draw.fill([x, y + h - 1.0, w, 1.0], 0x885000FF);
@@ -3432,9 +3449,42 @@ fn draw_ghost_strip(
     }
     let shown = cut(draw, &name, (w - icon_w - MARGIN * 2.0).max(16.0));
     draw.text(&shown, [x + MARGIN + icon_w, y + 4.0], 0xFFFFFFFF, true);
+    let detail=cut(draw,&detail,(w-2.*MARGIN).max(1.));draw.text(&detail,[x+MARGIN,y+17.],0xFFA8A8A8,true);
 }
 
 const LAYOUT_FILE: &str = "ui_layout.txt";
+const VISUAL_PREFS_FILE:&str="projection_view_v1.cfg";
+static PREFS_LAST:Mutex<Option<[u8;7]>>=Mutex::new(None);
+fn view_prefs(ui:&Ui)->[u8;7]{
+ let bits=u8::from(ui.show_blocks)|(u8::from(ui.show_verifier)<<1)|(u8::from(ui.show_outline)<<2)|(u8::from(ui.show_info)<<3)|(u8::from(ui.show_material_hud)<<4)|(u8::from(ui.original_colors)<<5)|(u8::from(ui.auto_use_hold)<<6);
+ [b'L',b'P',b'V',b'1',bits,ui.alpha_slot.min(2),u8::from(ui.auto_layer)]
+}
+fn apply_view_prefs(ui:&mut Ui,bytes:&[u8])->bool{
+ let Ok(a)=<[u8;7]>::try_from(bytes)else{return false};
+ if &a[..4]!=b"LPV1"||a[4]&0x80!=0||a[5]>2||a[6]>1{return false}
+ let bits=a[4];ui.show_blocks=bits&1!=0;ui.show_verifier=bits&2!=0;ui.show_outline=bits&4!=0;ui.show_info=bits&8!=0;
+ ui.show_material_hud=bits&16!=0;ui.original_colors=bits&32!=0;ui.auto_use_hold=bits&64!=0;ui.alpha_slot=a[5];ui.auto_layer=a[6]!=0;
+ true
+}
+fn load_view_prefs(host:&dyn ClientHost){
+ let mut guard=lock(&UI);let ui=guard.get_or_insert_with(Ui::default);
+ if let Ok(path)=ConfigPath::new(VISUAL_PREFS_FILE)&&let Ok(data)=host.data_files().read(&path){let _=apply_view_prefs(ui,&data);}
+ *lock(&PREFS_LAST)=Some(view_prefs(ui));
+}
+fn save_view_prefs(host:&dyn ClientHost){
+ let data=view_prefs(&lock(&UI).clone().unwrap_or_default());
+ if *lock(&PREFS_LAST)==Some(data){return}
+ if let Ok(path)=ConfigPath::new(VISUAL_PREFS_FILE)&&host.data_files().write(&path,&data).is_ok(){*lock(&PREFS_LAST)=Some(data);}
+}
+pub(crate) fn material_hud_enabled()->bool{lock(&UI).as_ref().is_none_or(|u|u.show_material_hud)}
+fn verification_kind<S:PartialEq,B:PartialEq>(actual:S,wanted:S,actual_block:B,wanted_block:B,air:bool)->Option<u8>{
+ if air{Some(0)}else if actual==wanted{None}else if actual_block==wanted_block{Some(3)}else{Some(1)}
+}
+fn verifier_color(kind:u8,original:bool)->(u32,u32){
+ if original{match kind{0=>(0x33B3E6,0x2C),1=>(0xFF3333,0x4C),2=>(0xFF4CE6,0x4C),_=>(0xFF9010,0x4C)}}
+ else{match kind{0=>(0xFF4040,0xB0),1=>(0xFF2020,0xB0),2=>(0x40A0FF,0xB0),_=>(0xFFA000,0xB0)}}
+}
+
 
 /// 读取拖动保存的悬浮按钮位置（存在模组数据目录的 ui_layout.txt）
 fn load_ui_layout(host: &dyn ClientHost) {
@@ -3520,7 +3570,7 @@ fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext) {
         *lock(&HITS) = hits;
         // 准星指向虚影方块时显示方块信息卡，并在世界渲染里高亮该格
         if let Some(model) = lock(&MODEL).clone()
-            && ui.preview
+            && ui.preview && ui.show_blocks && ui.show_info
             && let Some((pos, block)) = *lock(&AIM_GHOST)
         {
             let _ = pos;
@@ -4232,7 +4282,7 @@ fn draw_replace(host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, h
 }
 
 fn draw_layer(host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits: &mut Vec<(Target, [f32; 4])>) {
-    screen_title(draw, width, "分层搭建", "返回主菜单", hits);
+    screen_title(draw, width, "分层搭建", if ui.layer_from_config{"返回配置"}else{"返回主菜单"}, hits);
     let x = (width * 0.08).max(14.0);
     let col_w = width - x * 2.0;
     let mut y = 42.0;
@@ -4631,40 +4681,48 @@ fn draw_placement(draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, 
     draw.text(&fitted, [x, height - 22.0], 0xFFA8A8A8, true);
 }
 
-fn draw_config(draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits: &mut Vec<(Target, [f32; 4])>) {
-    screen_title(draw, width, "配置菜单", "返回主菜单", hits);
-    let x = (width * 0.08).max(14.0);
-    let col_w = width - x * 2.0;
-    let mut y = 46.0;
-    text_line(draw, "虚影显示设置（只影响本地预览）", 0xFFA8A8A8, x, col_w, &mut y);
-    y += 6.0;
-    let alpha_label = match ui.alpha_slot {
-        0 => "虚影不透明度:45%",
-        2 => "虚影不透明度:82%",
-        _ => "虚影不透明度:65%",
-    };
-    draw_buttons(
-        draw,
-        x,
-        y,
-        col_w,
-        &[
-            (
-                Target::Button(Btn::Toggle),
-                if ui.preview { "预览:开" } else { "预览:关" }.to_string(),
-            ),
-            (
-                Target::Button(Btn::Whole),
-                format!("显示:{}",ui.mode_name()),
-            ),
-            (Target::Button(Btn::Alpha), alpha_label.to_string()),
-        ],
-        hits,
-    );
-    y += 34.0;
-    let tip = "在分层搭建中选择 X/Y/Z 轴、单层、以上、以下或范围；简易放置只使用可见范围。";
-    let fitted = cut(draw, tip, col_w);
-    draw.text(&fitted, [x, y], 0xFFA8A8A8, true);
+fn draw_config(draw:&mut dyn DrawContext,width:f32,height:f32,ui:&Ui,hits:&mut Vec<(Target,[f32;4])>){
+ screen_title(draw,width,"配置菜单","返回主菜单",hits);
+ let x=(width*0.045).clamp(6.,14.);let w=(width-2.*x).max(1.);
+ let labels=["通用","信息叠加","视觉","颜色","快捷键","渲染层"];
+ for row in 0..2{
+  let set:Vec<_>=(0..3).map(|i|{let n=row*3+i;(Target::ConfigTab(n as u8),if ui.config_tab as usize==n{format!("✓ {}",labels[n])}else{labels[n].into()})}).collect();
+  draw_buttons(draw,x,38.+row as f32*26.,w,&set,hits);
+ }
+ let mut y=94.;
+ let on=|v:bool|if v{"开"}else{"关"};
+ match ui.config_tab{
+  0=>{
+   draw_buttons(draw,x,y,w,&[(Target::AutoPlaceToggle,format!("简易放置：{}",on(ui.auto_place))),(Target::AutoUseMode,if ui.auto_use_hold{"触发：使用键".into()}else{"触发：注视".into()})],hits);y+=28.;
+   draw_buttons(draw,x,y,w,&[(Target::Button(Btn::AutoLayer),if ui.single_y(){format!("自动升层：{}",on(ui.auto_layer))}else{"自动升层：仅Y单层".into()})],hits);y+=28.;
+   if y+14.<height{text_line(draw,"自动放置不会随配置文件自动开启。",0xFFA8A8A8,x,w,&mut y);}
+  }
+  1=>{
+   draw_buttons(draw,x,y,w,&[(Target::ConfigToggle(3),format!("方块信息：{}",on(ui.show_info))),(Target::ConfigToggle(4),format!("材料HUD：{}",on(ui.show_material_hud)))],hits);y+=28.;
+   draw_buttons(draw,x,y,w,&[(Target::ConfigToggle(1),format!("校验标记：{}",on(ui.show_verifier))), (Target::Button(Btn::Verify),"运行校验".into())],hits);y+=28.;
+   if y+14.<height{if let Some(line)=verify_summary(){text_line(draw,&line,0xFFA8A8A8,x,w,&mut y);}}
+  }
+  2=>{
+   draw_buttons(draw,x,y,w,&[(Target::Button(Btn::Toggle),format!("渲染：{}",on(ui.preview))),(Target::ConfigToggle(0),format!("虚影方块：{}",on(ui.show_blocks)))],hits);y+=28.;
+   draw_buttons(draw,x,y,w,&[(Target::ConfigToggle(1),format!("校验叠加：{}",on(ui.show_verifier))),(Target::ConfigToggle(2),format!("边框：{}",on(ui.show_outline)))],hits);y+=28.;
+   let alpha=[45,65,82][ui.alpha_slot.min(2)as usize];
+   draw_buttons(draw,x,y,w,&[(Target::Button(Btn::Alpha),format!("虚影不透明度：{alpha}%"))],hits);
+  }
+  3=>{
+   draw_buttons(draw,x,y,w,&[(Target::ConfigToggle(5),if ui.original_colors{"颜色：原版".into()}else{"颜色：高对比".into()})],hits);y+=28.;
+   let colors=["缺失","错方块","多余","错状态"];
+   for (i,label) in colors.into_iter().enumerate(){
+    let cw=w/4.;let bx=x+i as f32*cw;let (rgb,_)=verifier_color(i as u8,ui.original_colors);
+    draw.fill([bx+4.,y+3.,11.,11.],0xFF000000|rgb);
+    let fitted=cut(draw,label,(cw-21.).max(1.));draw.text(&fitted,[bx+19.,y+5.],0xFFFFFFFF,true);
+   }
+  }
+  _=>{
+   for label in ["使用键：原版简易放置（按住）","鼠标滚轮：调整位置页切换层","触屏：层的起点/终点按钮","此版快捷键为固定操作说明，不支持重绑"]{
+    if y+14.>height{break}text_line(draw,label,0xFFA8A8A8,x,w,&mut y);
+   }
+  }
+ }
 }
 
 fn draw_manager(draw: &mut dyn DrawContext, width: f32, height: f32, _ui: &Ui, hits: &mut Vec<(Target, [f32; 4])>) {
@@ -5072,7 +5130,7 @@ pub fn wheel(event: &mut MouseScrollingEvent) -> Flow {
         scroll_materials(screen, hide_full, if down { 1 } else { -1 });
         return Flow::Cancel;
     }
-    let placement = matches!(screen, Screen::Placement | Screen::Config);
+    let placement = matches!(screen, Screen::Placement | Screen::Layer);
     if !placement {
         return Flow::Continue;
     }
@@ -5135,8 +5193,18 @@ fn act(host: &mut dyn ClientHost, target: Target) {
             *lock(&PRESS) = None;
         }
         Target::Back => {
-            WANT_LIST.store(true, Ordering::Relaxed);
-            set_screen(Screen::Main);
+            let mut guard=lock(&UI);let ui=guard.get_or_insert_with(Ui::default);
+            if ui.screen==Screen::Layer&&ui.layer_from_config{ui.layer_from_config=false;ui.screen=Screen::Config;}
+            else{WANT_LIST.store(true, Ordering::Relaxed);ui.screen=Screen::Main;}
+        }
+        Target::ConfigTab(n)=>{
+            let mut guard=lock(&UI);let ui=guard.get_or_insert_with(Ui::default);
+            if n==5{ui.layer_from_config=true;ui.screen=Screen::Layer;}
+            else if n<5{ui.config_tab=n;}
+        }
+        Target::ConfigToggle(n)=>{
+            let mut guard=lock(&UI);let ui=guard.get_or_insert_with(Ui::default);
+            match n{0=>{ui.show_blocks=!ui.show_blocks;clear_easy_hold();},1=>ui.show_verifier=!ui.show_verifier,2=>ui.show_outline=!ui.show_outline,3=>ui.show_info=!ui.show_info,4=>ui.show_material_hud=!ui.show_material_hud,5=>ui.original_colors=!ui.original_colors,_=>{}}
         }
         Target::Refresh => {
             WANT_LIST.store(true, Ordering::Relaxed);
@@ -5328,7 +5396,7 @@ fn act(host: &mut dyn ClientHost, target: Target) {
                 ui.auto_place = !ui.auto_place;
                 let on = ui.auto_place;
                 set_status(
-                    if on { "已开启自动放置，使用当前所选触发方式" } else { "已关闭手持自动放置" },
+                    if on&&!ui.show_blocks { "虚影方块已隐藏，简易放置暂不执行" } else if on { "已开启自动放置，使用当前所选触发方式" } else { "已关闭手持自动放置" },
                     false,
                 );
             }
@@ -5577,7 +5645,7 @@ fn act(host: &mut dyn ClientHost, target: Target) {
                 // 走和一键搭建相同的处理
                 act(host, Target::QuickBuild);
             }
-            MainBtn::Layer => set_screen(Screen::Layer),
+            MainBtn::Layer => {if let Some(ui)=lock(&UI).as_mut(){ui.layer_from_config=false;}set_screen(Screen::Layer);},
             MainBtn::Auto => set_screen(Screen::Auto),
             MainBtn::SaveWorld => {
                 // 已确认的点保留：可以返回世界移动位置，再回来接着确认下一个点
@@ -5625,7 +5693,7 @@ fn act(host: &mut dyn ClientHost, target: Target) {
         Target::Button(button) => match button {
             Btn::Toggle => {
                 if let Some(ui) = lock(&UI).as_mut() {
-                    ui.preview = !ui.preview;
+                    ui.preview = !ui.preview;clear_easy_hold();
                 }
             }
             Btn::Whole => {
@@ -5777,7 +5845,7 @@ fn verify_summary() -> Option<String> {
     let v = guard.as_ref()?;
     let prefix = if v.done { "校验结束".to_string() }
         else {format!("校验中 {}%",v.cursor*100/v.volume.max(1))};
-    let mut summary = format!("{prefix}：缺失 {}，错误 {}，多余 {}，未检查 {}",v.missing,v.wrong,v.extra,v.unchecked);
+    let mut summary = format!("{prefix}：缺失 {}，错方块 {}，错状态 {}，多余 {}，未检查 {}",v.missing,v.wrong_block,v.wrong_state,v.extra,v.unchecked);
     if v.done {
         if let Some(sample)=v.samples.first(){summary.push_str(&format!("；例：{sample}"));}
     }
@@ -5816,7 +5884,8 @@ fn start_verify(host: &dyn ClientHost) {
         cursor: 0,
         volume: volume as usize,
         missing: 0,
-        wrong: 0,
+        wrong_block: 0,
+        wrong_state: 0,
         extra: 0,
         unchecked: 0,
         done: false,
@@ -6041,15 +6110,13 @@ fn verify_tick(host: &dyn ClientHost) {
                 let expected = host.block_state_id(want);
                 if expected.is_none(){v.unchecked+=1;continue;}
                 let actual_text = host.block_state_string(actual).unwrap_or(actual_name.clone());
-                if actual_air {
-                    v.missing += 1;
-                    if v.cells.len() < 400 { v.cells.push((lx, ly, lz, 0)); }
-                    if v.samples.len() < 6 { v.samples.push(format!("缺 {} {} {} 应为 {}", pos[0], pos[1], pos[2], want)); }
-                } else if !state_matches(Some(actual), expected) {
-                    v.wrong += 1;
-                    if v.cells.len() < 400 { v.cells.push((lx, ly, lz, 1)); }
-                    if v.samples.len() < 6 { v.samples.push(format!("错 {} {} {} 应为 {} 实为 {}", pos[0], pos[1], pos[2], want, actual_text)); }
+                let expected=expected.unwrap();
+                if let Some(kind)=verification_kind(actual,expected,actual.block(),expected.block(),actual_air){
+                    let label=match kind{0=>{v.missing+=1;"缺"},3=>{v.wrong_state+=1;"错状态"},_=>{v.wrong_block+=1;"错方块"}};
+                    if v.cells.len()<400{v.cells.push((lx,ly,lz,kind));}
+                    if v.samples.len()<6{v.samples.push(format!("{label} {} {} {} 应为 {} 实为 {}",pos[0],pos[1],pos[2],want,actual_text));}
                 }
+
             }
             None => {
                 if !actual_air {
@@ -6062,7 +6129,7 @@ fn verify_tick(host: &dyn ClientHost) {
     }
     if v.cursor >= v.volume {
         v.done = true;
-        let msg = format!("校验结束：缺失 {}，错误 {}，多余 {}，未检查 {}",v.missing,v.wrong,v.extra,v.unchecked);
+        let msg=format!("校验结束：缺失 {}，错方块 {}，错状态 {}，多余 {}，未检查 {}",v.missing,v.wrong_block,v.wrong_state,v.extra,v.unchecked);
         let incomplete = v.unchecked>0;
         drop(guard);
         set_status(msg,incomplete);
@@ -6154,4 +6221,25 @@ fn textured_selection_counts_only_clipped_runs(){
         let actual:BTreeSet<_>=result.groups.iter().flat_map(|(_,cells)|cells.iter().copied()).collect();
         assert_eq!(actual,want);assert_eq!(result.available,want.len() as u64);assert_eq!(result.shown,want.len());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn original_config_preferences_roundtrip_without_arming_placement(){
+ let mut src=Ui::default();src.show_blocks=false;src.show_material_hud=false;src.show_outline=false;src.show_info=false;src.alpha_slot=2;src.auto_layer=false;src.auto_use_hold=false;src.original_colors=false;src.auto_place=true;
+ let bytes=view_prefs(&src);let mut next=Ui::default();assert!(apply_view_prefs(&mut next,&bytes));assert_eq!(view_prefs(&next),bytes);assert!(!next.auto_place);
+ let mut invalid=bytes;invalid[4]|=0x80;assert!(!apply_view_prefs(&mut next,&invalid));assert_eq!(view_prefs(&next),bytes);
+ assert!(!apply_view_prefs(&mut next,&bytes[..6]));
+ assert_eq!(verifier_color(0,true),(0x33B3E6,0x2C));
+ assert_eq!(verifier_color(1,true),(0xFF3333,0x4C));
+ assert_eq!(verifier_color(2,true),(0xFF4CE6,0x4C));
+ assert_eq!(verifier_color(3,true),(0xFF9010,0x4C));
+}
+
+#[cfg(test)]
+#[test]fn verifier_distinguishes_wrong_block_and_wrong_state(){
+ assert_eq!(verification_kind(("stairs","north"),("stairs","north"),"stairs","stairs",false),None);
+ assert_eq!(verification_kind(("stairs","east"),("stairs","north"),"stairs","stairs",false),Some(3));
+ assert_eq!(verification_kind(("stone",""),("stairs","north"),"stone","stairs",false),Some(1));
+ assert_eq!(verification_kind(("air",""),("stairs","north"),"air","stairs",true),Some(0));
 }

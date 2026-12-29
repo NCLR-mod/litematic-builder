@@ -1,7 +1,7 @@
 id = "litematic_builder"
 name = "投影搭建器"
-version = "0.27.57"
-description = "0.27.57：精确方块状态、楼梯半砖原木放置、真实回写校验。"
+version = "0.27.58"
+description = "0.27.58：精确方块状态、楼梯半砖原木放置、真实回写校验。"
 
 
 authors = ["NCLR community"]
@@ -11,5 +11,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 256
 
 [wasm]
-sha512 = "7948d898e5fef71419f2e07f243fc4b4acaae402feb05c1827f6f816c94d9c0a750655687b5a578871fc45d213763e10278e1bd7e637824299d9764565422c9c"
+sha512 = "981e493a37290d77da41af4a5488682cdd7efb683620560a48c773ba721fec1ca10f9829e59ffe4ba681d6d3a575b176f71afc9d127a0fa5153acb4e41cae0e6"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
