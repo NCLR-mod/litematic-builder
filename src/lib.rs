@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use horizon_core::nbt::JavaString;
 use mod_api::prelude::*;
 use mod_api::{
-    BlockEdit, BlockRun, BlockState, Capability, ClientHost, HostBlockStates, SoundSource, ConfigPath, Flow, GuiLayerDrawEvent, GuiRenderPostEvent,
+    BlockEdit, BlockRun, BlockState, ClipBlock, ClipFluid, Capability, ClientHost, HostBlockStates, SoundSource, ConfigPath, Flow, GuiLayerDrawEvent, GuiRenderPostEvent,
     backend_mut_of, backend_of, BlockSide, Host, HostTransaction, Hooks, Identifier,
     GameMode, Hand, ItemKey, ItemResource,
     ItemStack, LevelRef, MenuClickedEvent, MenuClosedEvent, MenuReplace, MouseScrollingEvent,
@@ -3500,7 +3500,7 @@ fn try_auto_place(
     const AUTO_REACH: f64 = 4.8;
     // 每次请求最多放 1 格，速度由服务端每 4 tick 的节流控制
     const MAX_BATCH: usize = 1;
-    let eye = player.entity().eye_position(host);
+    let Some(eye) = player.entity().eye_position(host) else {return;};
     let mut requested: Vec<[i32; 3]> = vec![pos];
     if coords_text.len() <= 32768 {
         for part in coords_text.split('|').take(MAX_BATCH * 2) {
@@ -3530,20 +3530,14 @@ fn try_auto_place(
         if !level.is_loaded(host, p) {
             continue;
         }
-        if let Some(eye) = eye {
-            let dx = p[0] as f64 + 0.5 - eye[0];
-            let dy = p[1] as f64 + 0.5 - eye[1];
-            let dz = p[2] as f64 + 0.5 - eye[2];
-            if dx * dx + dy * dy + dz * dz > AUTO_REACH * AUTO_REACH + 1e-6 {
-                continue;
-            }
-        }
+        let center=p.map(|v|f64::from(v)+0.5);
+        let dist2=(0..3).map(|i|(center[i]-eye[i]).powi(2)).sum::<f64>();
+        if !dist2.is_finite() || dist2>AUTO_REACH*AUTO_REACH+1e-6 {continue;}
+        if !level.clip(host,eye,center,ClipBlock::Collider,ClipFluid::None)
+            .is_some_and(|h|h.miss||h.block==p) {continue;}
         // 同种方块已放下就算放好：漏斗/箱子等朝向状态和蓝图不一致时不再重复放置
-        if let Some(actual) = level.block_state(host, p)
-            && (actual == target || actual.block().id(host) == target.block().id(host))
-        {
-            continue;
-        }
+        let Some(actual) = level.block_state(host,p) else {continue;};
+        if actual==target || host.block_states().replaceable(actual)!=Some(true){continue;}
         if let Some((min, max)) = player_box
             && p[0] >= min[0]
             && p[0] <= max[0]
@@ -3599,6 +3593,11 @@ fn try_auto_place(
         return;
     }
     let creative = player.is_creative(host).unwrap_or(false);
+    let original_stack=stack.clone();
+    let Some(&write_pos)=positions.first() else {return;};
+    let Some(previous_state)=level.block_state(host,write_pos) else {return;};
+    if previous_state==target || host.block_states().replaceable(previous_state)!=Some(true){return;}
+    let mut deducted: Option<Option<ItemStack>>=None;
     if !creative && fluid_bucket.is_some() {
         // 放水源/岩浆源消耗桶：手里换成空桶（与原版用水桶/岩浆桶一致）
         let empty = Identifier::parse("minecraft:bucket")
@@ -3606,9 +3605,10 @@ fn try_auto_place(
             .and_then(|id| host.item_key(&id));
         let Some(empty) = empty else { return; };
         let Some(empty_stack) = ItemStack::new(empty, 1) else { return; };
-        if player.set_inventory_slot(host, slot, Some(empty_stack)).is_err() {
+        if player.set_inventory_slot(host, slot, Some(empty_stack.clone())).is_err() {
             return;
         }
+        deducted=Some(Some(empty_stack));
     } else if !creative {
         let allowed = positions.len().min(stack.count() as usize);
         positions.truncate(allowed);
@@ -3625,9 +3625,10 @@ fn try_auto_place(
             }
             Some(stack)
         };
-        if player.set_inventory_slot(host, slot, value).is_err() {
+        if player.set_inventory_slot(host, slot, value.clone()).is_err() {
             return;
         }
+        deducted=Some(value);
     }
     let runs: Vec<BlockRun> = positions
         .iter()
@@ -3646,7 +3647,17 @@ fn try_auto_place(
         filters: Vec::new(),
         runs,
     };
-    let _ = host.edit_blocks(&dimension, &edit);
+    let result=host.edit_blocks(&dimension,&edit);
+    if !matches!(result,Ok(n) if n>0) {
+        // If no block was written, restore only the exact slot we deducted.
+        // A changed or stale world/slot is never overwritten during recovery.
+        let unchanged=level.block_state(host,write_pos)==Some(previous_state);
+        if unchanged && let Some(expected)=deducted {
+            let current=player.inventory_slots(host).map(|slots|slots.into_iter().find(|(i,_)|*i==slot).map(|(_,stack)|stack));
+            if current==Some(expected){let _=player.set_inventory_slot(host,slot,Some(original_stack));}
+        }
+        return;
+    }
     // 像玩家亲手放置一样：挥一下主手，并在方块位置播放该方块自己的放置音效
     if let Some(living) = host.living(player.entity()) {
         let _ = living.swing(host, Hand::Main, true);

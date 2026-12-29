@@ -1,3 +1,12 @@
+# 0.27.56 - Exact schematic state and native placement
+
+- Compare a resolved complete BlockState for preview completion, layer advance and verification. Same block ID with a different facing/half/axis is a mismatch; an unloaded chunk or unknown state is not marked complete.
+- Keep the ghost visible until an actual server world update, not a successful packet send. Reset confirmation caches on a new level or loaded schematic.
+- Native Easy Place picks valid normal vanilla faces for axis blocks, single slabs, stairs, and selected wall-mounted/horizontal blocks; uses the real player yaw and clips the actual support face before sending. Double slabs/unsupported complex states may require manual interaction. No fake item or rotation, no special vanilla protocol encoding.
+- The mod-server route checks live replaceable loaded blocks, actual eye and visibility, preserved material requirement and sends only a single target; failed unchanged writes refund the exact deducted slot if still unchanged. Does not overwrite existing wrong-state blocks.
+- Verifier reports exact desired/actual state and unchecked unloaded/unknown cells.
+- Both client and server paths compile; native unit tests cover exact state matching and supported face/height selection. Native tests 5/5, Windows warm WASM build 21.08 s, official three standard library linking/API/init/registration and 5131 ZIP files passed. HMOD SHA256 a181a50dc16350a434fc032fe515dc9e1acdcb4e2ef291a45798d4b995f3bf66. Real iOS gameplay/vanilla server placement, connected shapes and advanced accurate-placement protocol still need testing.
+
 # 0.27.55 — Litematica 原版主菜单与简易放置第一阶段
 
 原版参考：[基本操作](https://github.com/maruohon/litematica/wiki/Basic-Operations)、[Easy Place](https://github.com/maruohon/litematica/wiki/Easy-Place)。基于用户自己的 0.27.54 独立实现，不重写解析、投影模型、区域保存、材料清单或原有服务器搭建扩展。

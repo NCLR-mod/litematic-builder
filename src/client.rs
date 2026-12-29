@@ -10,10 +10,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use mod_api::prelude::*;
 use mod_api::{
-    BlockState, ClipBlock, ClipFluid, Camera, CameraPoseEvent, CameraType, CameraTypeCycleEvent, ClientHost, ClientTickPostEvent, EntityRef, Hand, LevelRef, HostBlockStates, InteractionAttempt, InteractionKey, InteractionKeyMappingTriggeredEvent, ItemKey, ConfigPath, ConfigEntryKind, ConfigFiles, DrawContext, Flow, GuiLayer, GuiLayerDrawEvent,
+    BlockState, BlockFace, ClipBlock, ClipFluid, Camera, CameraPoseEvent, CameraType, CameraTypeCycleEvent, ClientHost, ClientTickPostEvent, EntityRef, Hand, LevelRef, HostBlockStates, InteractionAttempt, InteractionKey, InteractionKeyMappingTriggeredEvent, ItemKey, ConfigPath, ConfigEntryKind, ConfigFiles, DrawContext, Flow, GuiLayer, GuiLayerDrawEvent,
     GuiLayerPlacement, GuiRenderPostEvent, MouseScrollingEvent, MovementInputEvent, RegisterGuiLayersEvent, SubmitCustomGeometryEvent, Text,
     ModelInstance, ModelRef, TouchInputEvent, WorldDepth, WorldLine, WorldQuad,
-    LightCoords, Overlay, SoundPlay, SoundSource,
+    LightCoords, Overlay,
 };
 
 use crate::litematic::{Parser, Run};
@@ -52,6 +52,10 @@ static SERVER_DIM: Mutex<Option<String>> = Mutex::new(None);
 /// 否则单机玩过再进远程原版服会继续走服务端通道，自动放置发包回退永远不触发。
 pub fn on_client_level_load(host: &dyn ClientHost, dimension: &str) {
     clear_easy_hold();
+    *lock(&PLACED)=(None,BTreeSet::new(),0);
+    lock(&AUTO_PENDING).clear();
+    lock(&VANILLA_PENDING).clear();
+    *lock(&VERIFY)=None;
     let mut dim = lock_server_dim();
     if dim.is_none() {
         SERVER_HERE.store(false, Ordering::Relaxed);
@@ -276,6 +280,22 @@ static PALETTE_ITEMS: Mutex<Option<(String, Vec<Option<ItemKey>>)>> = Mutex::new
 /// 刚发给服务端、等世界回写的自动放置格：((局部坐标), 世界坐标, 调色板下标, 发送 tick)
 static AUTO_PENDING: Mutex<Vec<((u16, u16, u16), [i32; 3], u16, u32)>> = Mutex::new(Vec::new());
 
+// A completed schematic cell must match its resolved full state, not only its block type.
+fn state_matches<T: PartialEq>(actual: Option<T>, expected: Option<T>) -> bool {
+    matches!((actual, expected), (Some(actual), Some(expected)) if actual == expected)
+}
+
+#[cfg(test)]
+#[test]
+fn full_state_match_rejects_wrong_facing_and_unknown_registry_entries() {
+    assert!(state_matches(Some(("stairs", "north", "bottom")), Some(("stairs", "north", "bottom"))));
+    assert!(!state_matches(Some(("stairs", "north", "bottom")), Some(("stairs", "east", "bottom"))));
+    assert!(!state_matches(Some(("stairs", "north", "bottom")), Some(("stairs", "north", "top"))));
+    assert!(!state_matches(Some(1), None));
+    assert!(!state_matches(None, Some(1)));
+    assert!(!state_matches::<u32>(None, None));
+}
+
 fn palette_states(host: &dyn ClientHost, model: &Model) -> Vec<Option<BlockState>> {
     let mut cache = lock(&PALETTE_STATES);
     let fresh = cache.as_ref().is_some_and(|(name, _)| name == &model.name);
@@ -346,9 +366,7 @@ fn scan_placed_tick(host: &dyn ClientHost) {
                 }
                 let Some(actual) = level.block_state(host, *world) else { return true; };
                 let Some(target) = states.get(*block as usize).copied().flatten() else { return true; };
-                if actual == target
-                    || actual.block().id(host) == target.block().id(host)
-                {
+                if state_matches(Some(actual), Some(target)) {
                     if same_key {
                         guard.1.insert(*local);
                     }
@@ -372,14 +390,10 @@ fn scan_placed_tick(host: &dyn ClientHost) {
         let end = (start + 64).min(n);
         for &(lx, ly, lz, block) in &model.all_blocks[start..end] {
             let pos = [origin[0] + lx as i32, origin[1] + ly as i32, origin[2] + lz as i32];
-            let Some(actual) = level.block_state(host, pos) else { continue; };
-            let same = if let Some(target_state) = states.get(block as usize).copied().flatten() {
-                actual == target_state
-                    || actual.block().id(host) == target_state.block().id(host)
-            } else {
-                let target = model.palette.get(block as usize).map(String::as_str).unwrap_or("");
-                actual.block().id(host) == target.split('[').next().unwrap_or(target).trim()
-            };
+            let same = state_matches(
+                level.block_state(host, pos),
+                states.get(block as usize).copied().flatten(),
+            );
             if same {
                 guard.1.insert((lx, ly, lz));
             } else {
@@ -590,6 +604,7 @@ struct Verify {
     missing: u32,
     wrong: u32,
     extra: u32,
+    unchecked: u32,
     done: bool,
     samples: Vec<String>,
     /// 校验发现的问题格（本地坐标，kind: 0 缺 1 错 2 多），供世界内高亮
@@ -1393,8 +1408,6 @@ fn find_ghost_near_ray(
         -sin_pitch,
         cos_yaw * cos_pitch,
     ];
-    let placed_guard = lock(&PLACED);
-    let placed_same = placed_guard.0.as_ref() == Some(&placed_key(model, origin));
     let world_level = host.local_player().and_then(|p| p.entity().level(host));
     let states = palette_states(host, model);
     let mut best: Option<(PlaceTarget, f64)> = None;
@@ -1408,18 +1421,19 @@ fn find_ghost_near_ray(
         if !matches.get(block as usize).copied().unwrap_or(false) {
             continue;
         }
-        if placed_same && placed_guard.1.contains(&(lx, ly, lz)) {
-            continue;
-        }
+        // The render cache can lag world changes. Live state is authoritative.
         let world = [
             origin[0] + lx as i32,
             origin[1] + ly as i32,
             origin[2] + lz as i32,
         ];
         // 世界里已经是同种方块（朝向状态可能不同）就算放好，避免漏斗/箱子重复放
-        if let (Some(level), Some(target)) = (world_level, states.get(block as usize).copied().flatten())
-            && let Some(actual) = level.block_state(host, world)
-            && (actual == target || actual.block().id(host) == target.block().id(host))
+        let Some(level) = world_level else { continue; };
+        let Some(expected) = states.get(block as usize).copied().flatten() else { continue; };
+        let Some(actual) = level.block_state(host, world) else { continue; };
+        if state_matches(Some(actual), Some(expected))
+            || host.block_states().replaceable(actual) != Some(true)
+            || !level.is_loaded(host, world)
         {
             continue;
         }
@@ -1500,8 +1514,6 @@ fn raycast_ghost_for_auto(
     let mut tmy = first(pos[1], by, dir[1], sy);
     let mut tmz = first(pos[2], bz, dir[2], sz);
     let mut t = 0.0f64;
-    let placed_guard = lock(&PLACED);
-    let placed_same = placed_guard.0.as_ref() == Some(&placed_key(model, origin));
     let world_level = host.local_player().and_then(|p| p.entity().level(host));
     let states = palette_states(host, model);
     let top_layer = model.layers.len().saturating_sub(1);
@@ -1521,20 +1533,21 @@ fn raycast_ghost_for_auto(
             && (whole || ly as usize == layer.min(top_layer))
             && let Some(block) = ghost_block_at(model, lx as u16, ly as u16, lz as u16)
             && matches.get(block as usize).copied().unwrap_or(false)
-            && !(placed_same && placed_guard.1.contains(&(lx as u16, ly as u16, lz as u16)))
         {
             let world = [bx, by, bz];
-            if let (Some(level), Some(target)) = (world_level, states.get(block as usize).copied().flatten())
-                && let Some(actual) = level.block_state(host, world)
-                && (actual == target || actual.block().id(host) == target.block().id(host))
-            {
-                // already placed with possibly different facing; skip this cell
-                // fall through to DDA advance below
+            let level = world_level?;
+            if !level.is_loaded(host, world) { return None; }
+            let expected = states.get(block as usize).copied().flatten()?;
+            let actual = level.block_state(host, world)?;
+            // A wrong-facing or otherwise occupied cell is a correction for the player,
+            // not permission to replace it or aim through it.
+            if state_matches(Some(actual), Some(expected)) {
                 if tmx <= tmy && tmx <= tmz { t = tmx; tmx += tdx; bx += sx; }
                 else if tmy <= tmz { t = tmy; tmy += tdy; by += sy; }
                 else { t = tmz; tmz += tdz; bz += sz; }
                 continue;
             }
+            if host.block_states().replaceable(actual) != Some(true) { return None; }
             let center = [world[0] as f64 + 0.5, world[1] as f64 + 0.5, world[2] as f64 + 0.5];
             let dv = [center[0] - pos[0], center[1] - pos[1], center[2] - pos[2]];
             if dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2] <= AUTO_REACH * AUTO_REACH {
@@ -1641,7 +1654,83 @@ fn support_is_safe(host: &dyn ClientHost, state: BlockState, id: &str) -> bool {
 }
 
 /// 只允许这些普通建筑/地形方块作为远程服发包的点击附着面（右键放方块只会放置，不会开界面）
-fn support_is_safe_placeholder() {}
+/// State properties are read from the already rotated/mirrored schematic palette.
+fn state_property<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let (_, props) = text.split_once('[')?;
+    let props = props.strip_suffix(']')?;
+    props.split(',').find_map(|pair| {
+        let (name, value) = pair.trim().split_once('=')?;
+        (name.trim() == key).then(|| value.trim())
+    })
+}
+fn cardinal_from_yaw(yaw: f32) -> Option<&'static str> {
+    if !yaw.is_finite() { return None; }
+    Some(match (yaw / 90.0 + 0.5).floor().rem_euclid(4.0) as u8 {
+        0 => "south", 1 => "west", 2 => "north", _ => "east",
+    })
+}
+fn opposite_cardinal(dir: &str) -> Option<&'static str> {
+    match dir { "south" => Some("north"), "north" => Some("south"),
+        "west" => Some("east"), "east" => Some("west"), _ => None }
+}
+fn face_name(face: i32) -> &'static str {
+    match face { 0 => "down", 1 => "up", 2 => "north", 3 => "south", 4 => "west", 5 => "east", _ => "" }
+}
+fn face_wire(face: BlockFace) -> Option<i32> {
+    match face { BlockFace::Down=>Some(0), BlockFace::Up=>Some(1), BlockFace::North=>Some(2),
+        BlockFace::South=>Some(3), BlockFace::West=>Some(4), BlockFace::East=>Some(5), _=>None }
+}
+/// Restrict supported orientations to states vanilla can produce from this face and the actual yaw.
+/// Compound/neighbor-driven state properties are verified after the real server response.
+fn placement_cursor(text: &str, face: i32, mut cursor: [f32;3], yaw: Option<f32>) -> Option<[f32;3]> {
+    let id = text.split('[').next()?.strip_prefix("minecraft:").unwrap_or("");
+    if id.is_empty() { return Some(cursor); }
+    if let Some(axis) = state_property(text, "axis") {
+        // Pillars/logs use the axis of the clicked face.
+        let axis_face = match face {0|1=>"y",2|3=>"z",4|5=>"x",_=>return None};
+        if axis != axis_face {return None;}
+    }
+    let half = if id.ends_with("_slab") {state_property(text,"type")}
+        else if id.ends_with("_stairs") {state_property(text,"half")} else {None};
+    if let Some(half) = half {
+        // Double slabs require a separate manual second use against the existing slab.
+        if half == "double" { return None; }
+        match (half,face) {
+            ("top",1)|("bottom",0)=>return None,
+            ("top",2..=5)=>cursor[1]=0.75,
+            ("bottom",2..=5)=>cursor[1]=0.25,
+            ("top",0)|("bottom",1)=>{},
+            _=>return None,
+        }
+    }
+    if let Some(facing)=state_property(text,"facing") {
+        if id.ends_with("_stairs") {
+            if yaw.and_then(cardinal_from_yaw)!=Some(facing){return None;}
+        }else if matches!(id,"furnace"|"blast_furnace"|"smoker"|"barrel"|"loom"|"stonecutter")
+            && id!="barrel" {
+            if yaw.and_then(cardinal_from_yaw).and_then(opposite_cardinal)!=Some(facing){return None;}
+        }else if id=="wall_torch"||id.ends_with("_wall_torch")||id.ends_with("_wall_sign")||id.ends_with("_wall_banner") {
+            if face_name(face)!=facing{return None;}
+        }
+    }
+    Some(cursor)
+}
+
+#[cfg(test)]
+#[test]
+fn native_placement_face_and_height_respect_schematic_state() {
+    let mid=[0.5,0.5,0.5];
+    assert_eq!(placement_cursor("minecraft:oak_log[axis=x]",5,mid,None),Some(mid));
+    assert_eq!(placement_cursor("minecraft:oak_log[axis=x]",1,mid,None),None);
+    assert_eq!(placement_cursor("minecraft:stone_slab[type=top]",3,mid,None),Some([0.5,0.75,0.5]));
+    assert_eq!(placement_cursor("minecraft:stone_slab[type=bottom]",0,mid,None),None);
+    assert_eq!(placement_cursor("minecraft:stone_slab[type=double]",1,mid,None),None);
+    assert_eq!(placement_cursor("minecraft:oak_stairs[facing=north,half=bottom,shape=straight]",2,mid,Some(180.0)),Some([0.5,0.25,0.5]));
+    assert_eq!(placement_cursor("minecraft:oak_stairs[facing=north,half=bottom]",2,mid,Some(0.0)),None);
+    assert_eq!(placement_cursor("minecraft:furnace[facing=north]",3,mid,Some(0.0)),Some(mid));
+    assert_eq!(placement_cursor("minecraft:wall_torch[facing=east]",4,mid,None),None);
+    assert_eq!(placement_cursor("minecraft:wall_torch[facing=east]",5,mid,None),Some(mid));
+}
 /// 原版服务器兼容：替目标虚影格找一面能点的相邻实体方块，发 use_item_on
 fn vanilla_try_place(
     host: &mut dyn ClientHost,
@@ -1665,18 +1754,19 @@ fn vanilla_try_place(
         && let Some(target_state) = host.block_state_id(text)
         && let Some(actual) = level.block_state(host, p)
     {
-        if actual == target_state
-            || actual.block().id(host) == target_state.block().id(host)
-        {
+        if state_matches(Some(actual), Some(target_state)) {
             return false;
         }
     }
     // 目标格必须可替换（空气、草、雪层、水等）
-    if let Some(cur) = level.block_state(host, p)
-        && host.block_states().replaceable(cur) != Some(true)
-    {
-        return false;
-    }
+    if !level.is_loaded(host, p) { return false; }
+    let Some(cur) = level.block_state(host, p) else { return false; };
+    if host.block_states().replaceable(cur) != Some(true) { return false; }
+    let Some(text) = model.palette.get(target.block as usize) else { return false; };
+    if host.block_state_id(text).is_none() { return false; }
+    let Some(material) = palette_item_list(host, model).get(target.block as usize).copied().flatten() else { return false; };
+    if held_item_key(host) != Some(material) { return false; }
+    let yaw = host.local_rotation().map(|r|r[0]);
     // 不要往玩家身体里放
     let feet_y = eye[1] - 1.62;
     let cx = p[0] as f64 + 0.5;
@@ -1708,8 +1798,11 @@ fn vanilla_try_place(
         (5, [1, 0, 0], [1.0, 0.5, 0.5]),   // EAST
     ];
     let mut best: Option<(i32, [i32; 3], [f32; 3])> = None;
+    let mut best_dist = f64::INFINITY;
     for (face, normal, cursor) in FACES {
+        let Some(cursor) = placement_cursor(text, face, cursor, yaw) else { continue; };
         let q = [p[0] - normal[0], p[1] - normal[1], p[2] - normal[2]];
+        if !level.is_loaded(host,q) {continue;}
         let Some(state) = level.block_state(host, q) else { continue; };
         if host.block_states().replaceable(state) != Some(false) {
             continue;
@@ -1723,22 +1816,18 @@ fn vanilla_try_place(
         if !support_is_safe(host, state, &sid) {
             continue;
         }
-        let center = [q[0] as f64 + 0.5, q[1] as f64 + 0.5, q[2] as f64 + 0.5];
-        let dx = center[0] - eye[0];
-        let dy = center[1] - eye[1];
-        let dz = center[2] - eye[2];
-        let dist2 = dx * dx + dy * dy + dz * dz;
-        // 原版生存/创造方块交互距离约 4.5 格，留一点余量
-        if dist2 > 4.35 * 4.35 {
-            continue;
-        }
-        if best.as_ref().is_none_or(|(_, bq, _)| {
-            let bc = [bq[0] as f64 + 0.5, bq[1] as f64 + 0.5, bq[2] as f64 + 0.5];
-            dist2
-                < (bc[0] - eye[0]).powi(2) + (bc[1] - eye[1]).powi(2) + (bc[2] - eye[2]).powi(2)
-        }) {
-            best = Some((face, q, cursor));
-        }
+        // Raycast into the support by a tiny distance. Only use the actual visible
+        // support face and real hit point; never send a click through another block.
+        let point = std::array::from_fn::<_,3,_>(|i| q[i] as f64 + f64::from(cursor[i]) - f64::from(normal[i])*0.01);
+        let Some(hit) = level.clip(host,eye,point,ClipBlock::Outline,ClipFluid::None) else {continue;};
+        if hit.miss || hit.inside || hit.world_border || hit.block != q || face_wire(hit.face)!=Some(face) {continue;}
+        let hit_cursor = std::array::from_fn::<_,3,_>(|i| (hit.location[i] - q[i] as f64).clamp(0.0,1.0) as f32);
+        let Some(wanted) = placement_cursor(text,face,hit_cursor,yaw) else {continue;};
+        // If a partial support's true hit falls on the opposite half, skip it.
+        if (wanted[1] > 0.5 && hit_cursor[1] <= 0.5) || (wanted[1] < 0.5 && hit_cursor[1] > 0.5) {continue;}
+        let dist2 = (0..3).map(|i| (hit.location[i]-eye[i]).powi(2)).sum::<f64>();
+        if dist2 > 4.35 * 4.35 || !dist2.is_finite() {continue;}
+        if dist2 < best_dist { best=Some((face,q,hit_cursor));best_dist=dist2; }
     }
     let Some((face, clicked, cursor)) = best else {
         return false;
@@ -1758,31 +1847,18 @@ fn vanilla_try_place(
     let packet = mod_api::ServerboundPlayPacket::new(id, body);
     if host.send_packet(packet).is_ok() {
         // 远程原版服有时不回放放置音效：客户端本地补一个方块自己的放置音
-        if let Some(text) = model.palette.get(target.block as usize)
-            && let Some(target_state) = host.block_state_id(text)
-            && let Some(snd) = host.block_states().sound(target_state)
-        {
-            let pos = [p[0] as f64 + 0.5, p[1] as f64 + 0.5, p[2] as f64 + 0.5];
-            let play = SoundPlay::at(&snd.place, SoundSource::Blocks, pos)
-                .with_volume(((snd.volume + 1.0) * 0.5).clamp(0.1, 1.0))
-                .with_pitch((snd.pitch * 0.8).clamp(0.5, 2.0));
-            let _ = host.play_local_sound(&play, 0);
-        }
+        // The server's real block update/sound confirms the interaction.
         lock(&VANILLA_PENDING).push((p, tick_now));
         // 立刻把这一格记成已放，避免服务器方块回写慢时对同一格重复发包（功能方块会反复打开界面）
         if let Some(origin) = *lock(&ORIGIN) {
-            let key = placed_key(model, origin);
             let lx = p[0] - origin[0];
             let ly = p[1] - origin[1];
             let lz = p[2] - origin[2];
-            if lx >= 0 && ly >= 0 && lz >= 0 {
-                let mut guard = lock(&PLACED);
-                if guard.0.as_ref() != Some(&key) {
-                    guard.0 = Some(key);
-                    guard.1.clear();
-                    guard.2 = 0;
-                }
-                guard.1.insert((lx as u16, ly as u16, lz as u16));
+            if (0..=i32::from(u16::MAX)).contains(&lx)
+                && (0..=i32::from(u16::MAX)).contains(&ly)
+                && (0..=i32::from(u16::MAX)).contains(&lz)
+            {
+                lock(&AUTO_PENDING).push(((lx as u16, ly as u16, lz as u16), p, target.block, tick_now));
             }
         }
         true
@@ -1797,9 +1873,8 @@ fn layer_finished(host: &dyn ClientHost, model: &Model, origin: [i32; 3], layer:
     let Some(level) = player.entity().level(host) else { return false; };
     let Some(runs) = model.layers.get(layer) else { return false; };
     for run in runs {
-        let Some(text) = model.palette.get(run.block as usize) else { continue; };
-        let Some(target) = host.block_state_id(text) else { continue; };
-        let target_id = target.block().id(host);
+        let Some(text) = model.palette.get(run.block as usize) else { return false; };
+        let Some(target) = host.block_state_id(text) else { return false; };
         for dx in 0..run.len {
             let p = [
                 origin[0] + run.x as i32 + dx as i32,
@@ -1809,7 +1884,7 @@ fn layer_finished(host: &dyn ClientHost, model: &Model, origin: [i32; 3], layer:
             // 只比对方块种类：楼梯/栅栏/箱子/水源等状态会随周围环境变化，
             // 按完整状态比对会导致这一层永远“没搭完”或误判
             match level.block_state(host, p) {
-                Some(actual) if actual.block().id(host) == target_id => {}
+                Some(actual) if state_matches(Some(actual), Some(target)) => {}
                 None if level.is_loaded(host, p) => return false,
                 None => return false,
                 _ => return false,
@@ -1932,83 +2007,17 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
     let Some(target) = target else {
         return;
     };
+    if !easy_visible(host, target, reach_eye) { return; }
     let pos = target.world;
     let block = target.block;
     let Some(state) = model.palette.get(block as usize).cloned() else {
         return;
     };
     // 触距只有 4.5 格，扫描半径 5 就够；速度与原版按住右键一致（每 4 tick 放 1 格）
-    const RADIUS: i32 = 5;
-    const MAX_BATCH: usize = 1;
-    let placed_guard = lock(&PLACED);
-    let placed_same = placed_guard.0.as_ref() == Some(&placed_key(&model, origin));
-    let lx0 = pos[0] - origin[0];
-    let ly0 = pos[1] - origin[1];
-    let lz0 = pos[2] - origin[2];
-    let mut cells: Vec<([i32; 3], i32)> = vec![(pos, 0)];
-    for dz in -RADIUS..=RADIUS {
-        for dx in -RADIUS..=RADIUS {
-            let lx = lx0 + dx;
-            let lz = lz0 + dz;
-            if lx < 0 || lz < 0 || lx >= model.size[0] || lz >= model.size[2] {
-                continue;
-            }
-            let Some(column) = model.box_cols.get(&(lx as u16, lz as u16)) else {
-                continue;
-            };
-            for b in column {
-                if b.block != block {
-                    continue;
-                }
-                for ly in b.y0..b.y1 {
-                    let dy = ly as i32 - ly0;
-                    if dy < -RADIUS || dy > RADIUS {
-                        continue;
-                    }
-                    let dist = (dx * dx + dy * dy + dz * dz).min(i32::MAX);
-                    if dist > RADIUS * RADIUS {
-                        continue;
-                    }
-                    if placed_same && placed_guard.1.contains(&(lx as u16, ly, lz as u16)) {
-                        continue;
-                    }
-                    // 生存触距：从玩家眼睛到该格中心的距离必须在 4.5 格以内
-                    let wx = origin[0] + lx;
-                    let wy = origin[1] + ly as i32;
-                    let wz = origin[2] + lz;
-                    let cx = wx as f64 + 0.5 - reach_eye[0];
-                    let cy = wy as f64 + 0.5 - reach_eye[1];
-                    let cz = wz as f64 + 0.5 - reach_eye[2];
-                    if cx * cx + cy * cy + cz * cz > AUTO_REACH * AUTO_REACH {
-                        continue;
-                    }
-                    cells.push(([wx, wy, wz], dist));
-                }
-            }
-        }
-    }
-    drop(placed_guard);
-    // 跳过刚发出去、服务端世界还没回写的格，避免同一格重复请求和重复音效
     let tick_now = TICK_NO.load(Ordering::Relaxed);
-    let mut pending = lock(&AUTO_PENDING);
-    if !pending.is_empty() {
-        pending.retain(|(_, _, _, sent)| tick_now.wrapping_sub(*sent) <= 20);
-        cells.retain(|(p, _)| !pending.iter().any(|(_, world, _, _)| world == p));
-    }
-    drop(pending);
-    if ui.auto_use_hold{cells.retain(|(p,_)|*p==pos);}
-    cells.sort_by_key(|(_, dist)| *dist);
-    cells.dedup_by_key(|(p, _)| *p);
-    cells.truncate(credit_now.min(MAX_BATCH as u32) as usize);
-    if cells.is_empty() {
-        return;
-    }
-    let sending = cells.len() as u32;
-    let coords = format!("F|{}", cells
-        .iter()
-        .map(|(p, _)| format!("{},{},{}", p[0], p[1], p[2]))
-        .collect::<Vec<_>>()
-        .join("|"));
+    if credit_now==0 || lock(&AUTO_PENDING).iter().any(|(_,world,_,_)|*world==pos) {return;}
+    let cells=vec![(pos,0)];
+    let coords=format!("F|{},{},{}",pos[0],pos[1],pos[2]);
     let req = crate::bridge::Request {
         action: 7,
         origin_x: pos[0],
@@ -2019,7 +2028,6 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
         ..Default::default()
     };
     if crate::bridge::send(host, &req) {
-        let _ = sending;
         *lock(&AUTO_CREDIT) = 0;
         *lock(&AUTO_COOLDOWN) = 4;
         let mut pending = lock(&AUTO_PENDING);
@@ -2214,6 +2222,8 @@ pub fn tick(host: &mut dyn ClientHost) {
     *lock(&PREVIEW_SELECT) = None;
     *lock(&PALETTE_STATES) = None;
     *lock(&PALETTE_ITEMS) = None;
+    *lock(&PLACED)=(None,BTreeSet::new(),0);
+    lock(&VANILLA_PENDING).clear();
     *lock(&AUTO_PENDING) = Vec::new();
     *lock(&VERIFY) = None;
     // 在文件列表选中蓝图后：解析完立刻进入灵魂出窍，方便飞着对准落点
@@ -5810,14 +5820,13 @@ fn reapply_transform(host: &mut dyn ClientHost) {
 fn verify_summary() -> Option<String> {
     let guard = lock(&VERIFY);
     let v = guard.as_ref()?;
-    Some(if v.done {
-        match v.samples.first() {
-            Some(sample) => format!("校验完成：缺失 {} · 错误 {} · 多余 {} · 例：{}", v.missing, v.wrong, v.extra, sample),
-            None => format!("校验完成：缺失 {} · 错误 {} · 多余 {}", v.missing, v.wrong, v.extra),
-        }
-    } else {
-        format!("校验中 {}%：缺失 {} · 错误 {} · 多余 {}", v.cursor * 100 / v.volume.max(1), v.missing, v.wrong, v.extra)
-    })
+    let prefix = if v.done { "校验结束".to_string() }
+        else {format!("校验中 {}%",v.cursor*100/v.volume.max(1))};
+    let mut summary = format!("{prefix}：缺失 {}，错误 {}，多余 {}，未检查 {}",v.missing,v.wrong,v.extra,v.unchecked);
+    if v.done {
+        if let Some(sample)=v.samples.first(){summary.push_str(&format!("；例：{sample}"));}
+    }
+    Some(summary)
 }
 
 fn start_verify(host: &dyn ClientHost) {
@@ -5854,6 +5863,7 @@ fn start_verify(host: &dyn ClientHost) {
         missing: 0,
         wrong: 0,
         extra: 0,
+        unchecked: 0,
         done: false,
         samples: Vec::new(),
         cells: Vec::new(),
@@ -6066,20 +6076,24 @@ fn verify_tick(host: &dyn ClientHost) {
         let lz = (rest % sz) as i32;
         let ly = (rest / sz) as i32;
         let pos = [origin[0] + lx, origin[1] + ly, origin[2] + lz];
-        let Some(actual) = level.block_state(host, pos) else { continue };
+        if !level.is_loaded(host,pos) {v.unchecked+=1;continue;}
+        let Some(actual) = level.block_state(host, pos) else {v.unchecked+=1;continue;};
         let actual_name = actual.block().id(host);
         let actual_air = actual_name == "minecraft:air" || actual_name == "minecraft:cave_air" || actual_name == "minecraft:void_air";
         match v.expected.get(&(lx, ly, lz)).copied() {
             Some(block) => {
-                let want = model.palette.get(block as usize).map(|s| s.split('[').next().unwrap_or(s).trim()).unwrap_or("");
+                let want = model.palette.get(block as usize).map(String::as_str).unwrap_or("");
+                let expected = host.block_state_id(want);
+                if expected.is_none(){v.unchecked+=1;continue;}
+                let actual_text = host.block_state_string(actual).unwrap_or(actual_name.clone());
                 if actual_air {
                     v.missing += 1;
                     if v.cells.len() < 400 { v.cells.push((lx, ly, lz, 0)); }
                     if v.samples.len() < 6 { v.samples.push(format!("缺 {} {} {} 应为 {}", pos[0], pos[1], pos[2], want)); }
-                } else if want != actual_name {
+                } else if !state_matches(Some(actual), expected) {
                     v.wrong += 1;
                     if v.cells.len() < 400 { v.cells.push((lx, ly, lz, 1)); }
-                    if v.samples.len() < 6 { v.samples.push(format!("错 {} {} {} 应为 {} 实为 {}", pos[0], pos[1], pos[2], want, actual_name)); }
+                    if v.samples.len() < 6 { v.samples.push(format!("错 {} {} {} 应为 {} 实为 {}", pos[0], pos[1], pos[2], want, actual_text)); }
                 }
             }
             None => {
@@ -6093,9 +6107,10 @@ fn verify_tick(host: &dyn ClientHost) {
     }
     if v.cursor >= v.volume {
         v.done = true;
-        let msg = format!("校验完成：缺失 {} · 错误 {} · 多余 {}", v.missing, v.wrong, v.extra);
+        let msg = format!("校验结束：缺失 {}，错误 {}，多余 {}，未检查 {}",v.missing,v.wrong,v.extra,v.unchecked);
+        let incomplete = v.unchecked>0;
         drop(guard);
-        set_status(msg, false);
+        set_status(msg,incomplete);
     }
 }
 
