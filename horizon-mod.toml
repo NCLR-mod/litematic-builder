@@ -1,7 +1,7 @@
 id = "litematic_builder"
 name = "投影搭建器"
-version = "0.27.64"
-description = "0.27.64：修复大型投影自动放置的全图搜索卡顿及30万格边界。"
+version = "0.27.65"
+description = "0.27.65：修复大型投影已搭建状态与进度、材料统计。"
 
 
 authors = ["NCLR community"]
@@ -11,5 +11,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 256
 
 [wasm]
-sha512 = "506ff19f8bd8f5e6f6bc5dce88f4060fc2750f98835561104b4779ad255bf0d152a14abfb47a2164690a377f0bf63f7b55402e803d154da072e9e7d37e13e3ec"
+sha512 = "aff96f0008efe35af3d5ba155fdf990a7288375c18a529cb30fc61c22133dd0f090c1d74ea5d64df92b4206289b348967b4a4a69ca1f2b8df7fbab19914880c3"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

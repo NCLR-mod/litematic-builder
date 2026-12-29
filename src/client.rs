@@ -53,7 +53,7 @@ static SERVER_DIM: Mutex<Option<String>> = Mutex::new(None);
 pub fn on_client_level_load(host: &dyn ClientHost, dimension: &str) {
     if lock_server_dim().is_some() { finish_layer_session(host); }
     clear_easy_hold();
-    *lock(&PLACED)=(None,BTreeSet::new(),0);
+    *lock(&PLACED)=(None,PlacedCache::new(),PlacedScan::new());
     lock(&AUTO_PENDING).clear();
     lock(&VANILLA_PENDING).clear();
     *lock(&VERIFY)=None;
@@ -112,8 +112,6 @@ struct Model {
     boxes: Vec<GhostBox>,
     /// 调色板每一项对应的原版贴图虚影模型下标（GHOST_MODEL_KEYS）
     palette_models: Vec<Option<u16>>,
-    /// 全部非空气投影格 (x, y, z, 调色板下标)，用于校验后隐藏已经放好的虚影
-    all_blocks: Vec<(u16, u16, u16, u16)>,
     first: usize,
     last: usize,
     total: u64,
@@ -338,8 +336,96 @@ struct PlacedKey {
     rot: u8,
     mirror: bool,
 }
-static PLACED: Mutex<(Option<PlacedKey>, BTreeSet<(u16, u16, u16)>, usize)> =
-    Mutex::new((None, BTreeSet::new(), 0));
+// A fixed-size bitmap per 16^3 local section. Dense built structures
+// need one bit per cell instead of a tree node per cell. Sparse or very
+// large worlds still have a hard memory bound; only confirmed cells count.
+const PLACED_SECTION_LIMIT: usize = 4096;
+type LocalCell = (u16, u16, u16);
+type SectionKey = (u16, u16, u16);
+struct PlacedSection { bits: Box<[u64; 64]>, count: usize, stamp: u64 }
+struct PlacedCache {
+    sections: BTreeMap<SectionKey, PlacedSection>,
+    recent: BTreeSet<(u64, SectionKey)>,
+    count: usize,
+    stamp: u64,
+    limit: usize,
+    evicted: bool,
+}
+impl PlacedCache {
+    const fn new() -> Self { Self::with_limit(PLACED_SECTION_LIMIT) }
+    const fn with_limit(limit: usize) -> Self {
+        Self { sections: BTreeMap::new(), recent: BTreeSet::new(), count: 0, stamp: 0, limit, evicted: false }
+    }
+    fn key_bit(&(x,y,z): &LocalCell) -> (SectionKey, usize, u64) {
+        let bit = usize::from(x%16) + usize::from(z%16)*16 + usize::from(y%16)*256;
+        ((x/16,y/16,z/16), bit/64, 1u64 << (bit%64))
+    }
+    fn contains(&self, cell: &LocalCell) -> bool {
+        let (key, word, mask) = Self::key_bit(cell);
+        self.sections.get(&key).is_some_and(|section| section.bits[word]&mask != 0)
+    }
+    fn len(&self) -> usize { self.count }
+    fn set(&mut self, cell: LocalCell, confirmed: bool) {
+        let (key, word, mask) = Self::key_bit(&cell);
+        if !self.sections.contains_key(&key) {
+            if !confirmed || self.limit == 0 { return; }
+            if self.sections.len() == self.limit {
+                if let Some((_, oldest)) = self.recent.pop_first() {
+                    if let Some(section) = self.sections.remove(&oldest) { self.count -= section.count; }
+                    self.evicted = true;
+                }
+            }
+            self.sections.insert(key, PlacedSection { bits: Box::new([0;64]), count:0, stamp:0 });
+        }
+        let section = self.sections.get_mut(&key).unwrap();
+        self.recent.remove(&(section.stamp,key));
+        let before = section.bits[word]&mask != 0;
+        if confirmed && !before {
+            section.bits[word] |= mask; section.count += 1; self.count += 1;
+        } else if !confirmed && before {
+            section.bits[word] &= !mask; section.count -= 1; self.count -= 1;
+        }
+        if section.count == 0 {
+            self.sections.remove(&key);
+        } else {
+            self.stamp = self.stamp.saturating_add(1);
+            section.stamp = self.stamp;
+            self.recent.insert((section.stamp,key));
+        }
+    }
+}
+#[derive(Default)]
+struct PlacedScan { layer: usize, run: usize, dx: u16, near: usize }
+impl PlacedScan {
+    const fn new() -> Self { Self { layer:0,run:0,dx:0,near:0 } }
+    // One bounded step through the original compressed runs: even a huge
+    // empty layer or a long run does not require allocating any cell array.
+    fn next_global(&mut self, layers: &[Vec<Run>]) -> Option<(LocalCell,u16)> {
+        let Some(row) = layers.get(self.layer) else { self.layer=0; self.run=0; self.dx=0; return None; };
+        let Some(run) = row.get(self.run) else { self.layer+=1; self.run=0; self.dx=0; return None; };
+        if self.dx >= run.len { self.run+=1; self.dx=0; return None; }
+        let x = run.x.checked_add(self.dx);
+        self.dx += 1;
+        if self.dx >= run.len { self.run+=1; self.dx=0; }
+        Some(((x?,u16::try_from(self.layer).ok()?,run.z),run.block))
+    }
+    // Revisit the player's immediate building area in parallel with the
+    // cyclic global pass, so manual placement/removal far into a large file
+    // does not have to wait for hundreds of thousands of earlier cells.
+    fn next_near(&mut self, model: &Model, center: [i32;3]) -> Option<(LocalCell,u16)> {
+        const WIDTH: usize = 13;
+        let n = self.near;
+        self.near = (n+1)%(WIDTH*WIDTH*WIDTH);
+        let x = center[0].saturating_add((n%WIDTH) as i32-6);
+        let z = center[2].saturating_add(((n/WIDTH)%WIDTH) as i32-6);
+        let y = center[1].saturating_add((n/(WIDTH*WIDTH)) as i32-6);
+        if [x,y,z].into_iter().zip(model.size).any(|(v,extent)| v<0 || v>=extent) { return None; }
+        let (x,y,z) = (u16::try_from(x).ok()?,u16::try_from(y).ok()?,u16::try_from(z).ok()?);
+        Some(((x,y,z),ghost_block_at(model,x,y,z)?))
+    }
+}
+static PLACED: Mutex<(Option<PlacedKey>, PlacedCache, PlacedScan)> =
+    Mutex::new((None, PlacedCache::new(), PlacedScan::new()));
 /// 调色板解析缓存：方块状态 / 对应物品（避免每 tick 每格重复字符串转状态）
 static PALETTE_STATES: Mutex<Option<(String, Vec<Option<BlockState>>)>> = Mutex::new(None);
 static PALETTE_ITEMS: Mutex<Option<(String, Vec<Option<ItemKey>>)>> = Mutex::new(None);
@@ -417,64 +503,127 @@ fn scan_placed_tick(host: &dyn ClientHost) {
     let Some(player) = host.local_player() else { return; };
     let Some(level) = player.entity().level(host) else { return; };
     let key = placed_key(&model, origin);
-    let n = model.all_blocks.len();
     let states = palette_states(host, &model);
     let tick_now = TICK_NO.load(Ordering::Relaxed);
-    // 刚让服务端放的格优先确认：世界一更新就立刻隐藏虚影，不用等后台整圈扫描
-    {
-        let mut pending = lock(&AUTO_PENDING);
-        if !pending.is_empty() {
-            let mut guard = lock(&PLACED);
-            let same_key = guard.0.as_ref() == Some(&key);
-            pending.retain(|(local, world, block, sent, before)| {
-                if tick_now.wrapping_sub(*sent) > 20 {
-                    return false;
-                }
-                let Some(actual) = level.block_state(host, *world) else { return true; };
-                let Some(target) = states.get(*block as usize).copied().flatten() else { return true; };
-                if state_matches(Some(actual), Some(target)) {
-                    if same_key {
-                        guard.1.insert(*local);
-                    }
-                    lock(&VANILLA_PENDING).retain(|(p,_)|p!=world);
-                    false
-                } else if actual!=*before && model.palette.get(*block as usize).is_some_and(|wanted|
-                    host.block_state_string(actual).is_some_and(|text|double_slab_merge_face(wanted,&text).is_some())){
-                    // The first actual half is now confirmed. Do not hide the
-                    // unfinished ghost; permit a second real use only after this update.
-                    lock(&VANILLA_PENDING).retain(|(p,_)|p!=world);
-                    false
-                } else {
-                    true
-                }
-            });
+    let mut pending = lock(&AUTO_PENDING);
+    let mut guard = lock(&PLACED);
+    if guard.0.as_ref() != Some(&key) {
+        *guard = (Some(key), PlacedCache::new(), PlacedScan::new());
+    }
+    // A response is valid only for the current schematic and origin.
+    // A moved projection must never hide a cell based on an old packet.
+    pending.retain(|(local, world, block, sent, before)| {
+        if tick_now.wrapping_sub(*sent) > 20
+            || !pending_matches_projection(&model,origin,*local,*world,*block)
+        {
+            lock(&VANILLA_PENDING).retain(|(p,_)|p!=world);
+            return false;
+        }
+        if !level.is_loaded(host,*world) { return true; }
+        let Some(actual) = level.block_state(host, *world) else { return true; };
+        let Some(target) = states.get(*block as usize).copied().flatten() else { return true; };
+        if state_matches(Some(actual),Some(target)) {
+            guard.1.set(*local,true);
+            lock(&VANILLA_PENDING).retain(|(p,_)|p!=world);
+            false
+        } else if actual!=*before && model.palette.get(*block as usize).is_some_and(|wanted|
+            host.block_state_string(actual).is_some_and(|text|double_slab_merge_face(wanted,&text).is_some()))
+        {
+            // Confirm the first actual half without hiding the unfinished ghost.
+            lock(&VANILLA_PENDING).retain(|(p,_)|p!=world);
+            false
+        } else { true }
+    });
+    drop(pending);
+    let center = player.entity().eye_position(host).filter(|p|p.iter().all(|v|v.is_finite()))
+        .map(|p| std::array::from_fn(|i|(p[i].floor() as i32).saturating_sub(origin[i])));
+    // At most 32 global + 32 local attempts per tick, no unbounded world
+    // queries. Only known loaded and actually matching full states count.
+    let check = |local:LocalCell, block:u16, cache:&mut PlacedCache| {
+        let Some(pos)=placed_world(origin,local) else { return; };
+        if !level.is_loaded(host,pos) { return; }
+        let Some(actual)=level.block_state(host,pos) else { return; };
+        cache.set(local,state_matches(Some(actual),states.get(block as usize).copied().flatten()));
+    };
+    for _ in 0..32 {
+        if let Some((local,block))=guard.2.next_global(&model.layers) { check(local,block,&mut guard.1); }
+    }
+    if let Some(center)=center {
+        for _ in 0..32 {
+            if let Some((local,block))=guard.2.next_near(&model,center) { check(local,block,&mut guard.1); }
         }
     }
-    if n == 0 { return; }
-    {
-        let mut guard = lock(&PLACED);
-        if guard.0.as_ref() != Some(&key) {
-            guard.0 = Some(key);
-            guard.1.clear();
-            guard.2 = 0;
+
+}
+
+fn placed_world(origin:[i32;3],(x,y,z):LocalCell)->Option<[i32;3]> {
+    Some([origin[0].checked_add(i32::from(x))?, origin[1].checked_add(i32::from(y))?, origin[2].checked_add(i32::from(z))?])
+}
+
+fn pending_matches_projection(model:&Model,origin:[i32;3],local:LocalCell,world:[i32;3],block:u16)->bool {
+    placed_world(origin,local)==Some(world) && ghost_block_at(model,local.0,local.1,local.2)==Some(block)
+}
+
+#[cfg(test)]
+#[test]
+fn placed_section_cache_counts_bits_and_evicts_least_recent_section() {
+    let mut cache=PlacedCache::with_limit(2);
+    for y in 0..16 { for z in 0..16 { for x in 0..16 { cache.set((x,y,z),true); }}}
+    assert_eq!(cache.len(),4096);
+    assert_eq!(cache.sections.len(),1);
+    cache.set((15,15,15),true); assert_eq!(cache.len(),4096);
+    cache.set((15,15,15),false); assert_eq!(cache.len(),4095);
+    assert!(!cache.contains(&(15,15,15)));
+    cache.set((16,0,0),true);
+    cache.set((0,0,0),true); // refresh the dense section
+    cache.set((32,0,0),true);
+    assert!(cache.evicted);
+    assert_eq!(cache.sections.len(),2);
+    assert!(!cache.contains(&(16,0,0)));
+    assert!(cache.contains(&(0,0,0)) && cache.contains(&(32,0,0)));
+    assert_eq!(cache.len(),4096);
+    cache.set((32,0,0),false);
+    cache.set((44,44,44),false);
+    assert_eq!(cache.len(),4095);
+    assert_eq!(cache.sections.len(),1);
+}
+
+#[cfg(test)]
+#[test]
+fn placed_scan_reaches_far_cells_without_flattening_and_rejects_stale_origin() {
+    use crate::litematic::Structure;
+    let model=build_model("placed-scan",Structure{
+        size:[100,32,100],region_boxes:None,
+        palette:vec!["minecraft:stone_slab[type=double]".into()],
+        layers:(0..32).map(|y|if y==0{vec![]}else{(0..100).map(|z|Run{x:0,z,len:100,block:0}).collect()}).collect(),
+        regions:1,blocks:310_000,
+    },false);
+    let mut scan=PlacedScan::new();
+    let mut count=0;
+    let mut last=None;
+    for _ in 0..310_100 {
+        if let Some((local,block))=scan.next_global(&model.layers) {
+            count+=1; last=Some(local); assert_eq!(block,0);
+            if count==310_000 { break; }
         }
-        let start = guard.2.min(n);
-        // 自己放的格由上面的待确认列表即时更新；后台整圈扫描放慢到 64 格/tick，省 CPU
-        let end = (start + 64).min(n);
-        for &(lx, ly, lz, block) in &model.all_blocks[start..end] {
-            let pos = [origin[0] + lx as i32, origin[1] + ly as i32, origin[2] + lz as i32];
-            let same = state_matches(
-                level.block_state(host, pos),
-                states.get(block as usize).copied().flatten(),
-            );
-            if same {
-                guard.1.insert((lx, ly, lz));
-            } else {
-                guard.1.remove(&(lx, ly, lz));
-            }
-        }
-        guard.2 = if end >= n { 0 } else { end };
     }
+    assert_eq!(count,310_000);
+    assert_eq!(last,Some((99,31,99)));
+    let mut nearby=BTreeSet::new();
+    for _ in 0..13*13*13 {
+        if let Some((local,_))=scan.next_near(&model,[95,31,95]) { nearby.insert(local); }
+    }
+    assert!(nearby.contains(&(99,31,99)));
+    assert!(!nearby.contains(&(0,1,0)));
+    let local=(99,31,99);
+    let origin=[-120,-60,-120];
+    let world=placed_world(origin,local).unwrap();
+    assert!(pending_matches_projection(&model,origin,local,world,0));
+    assert!(!pending_matches_projection(&model,[-119,-60,-120],local,world,0));
+    assert!(!pending_matches_projection(&model,origin,local,world,1));
+    assert!(placed_world([i32::MAX,0,0],(1,0,0)).is_none());
+    assert_eq!(model.total,310_000);
+    assert_eq!(local_need_base(&model),vec![("minecraft:stone_slab".into(),620_000)]);
 }
 
 /// 某个局部投影格是否已经在世界里放好
@@ -1037,8 +1186,7 @@ fn clear_local_blueprint() {
     *lock(&MAT_LIST) = None;
     *lock(&STEP) = 1;
     *lock(&LAST_SYNC) = None;
-    *lock(&PLACED) = (None, BTreeSet::new(), 0);
-    *lock(&LOCAL_NEED) = None;
+    *lock(&PLACED) = (None, PlacedCache::new(), PlacedScan::new());
     *lock(&AUTO_PENDING) = Vec::new();
     *lock(&VERIFY) = None;
     crate::hud::set_local_panel(None);
@@ -1494,19 +1642,6 @@ fn build_model(name: &str, structure: crate::litematic::Structure, simplified: b
         layers.push(kept);
     }
     let boxes = build_boxes(&layers);
-    // 全部非空气投影格 (x, y, z, 调色板下标)，用于校验/放置查询（上限 30 万格）；
-    // 虚影渲染改为按相机位置从 model.layers 动态选最近区域，不再全图隔格抽稀。
-    let mut all_blocks: Vec<(u16, u16, u16, u16)> = Vec::with_capacity((total as usize).min(300_000));
-    'blocks: for (y, layer) in layers.iter().enumerate() {
-        for run in layer {
-            for dx in 0..run.len {
-                if all_blocks.len() >= 300_000 {
-                    break 'blocks;
-                }
-                all_blocks.push((run.x + dx, y as u16, run.z, run.block));
-            }
-        }
-    }
     let first = layers.iter().position(|layer| !layer.is_empty()).unwrap_or(0);
     let last = layers
         .iter()
@@ -1526,7 +1661,6 @@ fn build_model(name: &str, structure: crate::litematic::Structure, simplified: b
         colors,
         boxes,
         palette_models,
-        all_blocks,
         first,
         last,
         total,
@@ -1667,7 +1801,7 @@ fn near_ray_large_schematic_queries_beyond_scan_cap_and_respects_slice() {
         size:[100,31,100], region_boxes:None, palette:vec!["minecraft:stone".into()],
         layers, regions:1, blocks:310_000,
     }, false);
-    assert_eq!(model.all_blocks.len(), 300_000);
+    assert_eq!(model.total, 310_000);
     let origin = [-200, -40, -300];
     let eye = [-190.5, -9.5, -290.5];
     let dir = [0.0, 0.0, 1.0];
@@ -1699,7 +1833,7 @@ fn near_ray_matches_reference_scoring_with_negative_origin_and_clipped_slice() {
     for dir in [[0.,0.,1.],[0.,0.,-1.],[0.,1.,0.],[0.6,0.,0.8]] {
         let got = near_ray_candidates(&model, origin, eye, dir, &[true,false], slice, AUTO_REACH, 1.5);
         let mut expected = Vec::new();
-        for &(x,y,z,block) in &model.all_blocks {
+        for (x,y,z,block) in model.layers.iter().enumerate().flat_map(|(y,runs)|runs.iter().flat_map(move |r|(r.x..r.x+r.len).map(move |x|(x,y as u16,r.z,r.block)))) {
             if block != 0 || !slice.contains(x as usize,y as usize,z as usize) { continue; }
             let w = [origin[0]+i32::from(x),origin[1]+i32::from(y),origin[2]+i32::from(z)];
             let v = [f64::from(w[0])+0.5-eye[0],f64::from(w[1])+0.5-eye[1],f64::from(w[2])+0.5-eye[2]];
@@ -2531,7 +2665,7 @@ pub fn tick(host: &mut dyn ClientHost) {
     *lock(&PREVIEW_SELECT) = None;
     *lock(&PALETTE_STATES) = None;
     *lock(&PALETTE_ITEMS) = None;
-    *lock(&PLACED)=(None,BTreeSet::new(),0);
+    *lock(&PLACED)=(None,PlacedCache::new(),PlacedScan::new());
     lock(&VANILLA_PENDING).clear();
     *lock(&AUTO_PENDING) = Vec::new();
     *lock(&VERIFY) = None;
@@ -4378,31 +4512,11 @@ fn restored_main_menu_controls_fit_touch_screens(){
 
 /// 材料清单：图标 + 本地化名称 + 总计/已有/缺失 + 每行 替换 / 忽略 按钮
 /// 蓝图需求缓存：换蓝图才重算，别每帧把几十万段重扫一遍
-static LOCAL_NEED: Mutex<Option<(String, Vec<(String, i32)>)>> = Mutex::new(None);
-
 fn local_need_base(model: &Model) -> Vec<(String, i32)> {
-    let mut cache = lock(&LOCAL_NEED);
-    if let Some((name, list)) = cache.as_ref()
-        && name == &model.name
-    {
-        return list.clone();
-    }
-    let mut need: HashMap<String, i32> = HashMap::new();
-    for layer in &model.layers {
-        for run in layer {
-            let Some(text) = model.palette.get(run.block as usize) else {
-                continue;
-            };
-            let base = text.split('[').next().unwrap_or(text).trim();
-            if base.is_empty() {
-                continue;
-            }
-            *need.entry(base.to_string()).or_insert(0) += i32::from(run.len);
-        }
-    }
-    let list: Vec<(String, i32)> = need.into_iter().collect();
-    *cache = Some((model.name.clone(), list.clone()));
-    list
+    model.materials.iter().map(|(base,count)| {
+        let id = if base.contains(':') { base.clone() } else { format!("minecraft:{base}") };
+        (id,(*count).min(i32::MAX as u64) as i32)
+    }).collect()
 }
 
 /// 本机统计的材料需求：Vec<(显示名, 需要数量, 背包已有数量)>
@@ -4441,12 +4555,14 @@ fn refresh_local_panel(host: &dyn ClientHost) {
         crate::hud::set_local_panel(None);
         return;
     };
-    let total = if model.all_blocks.is_empty() {
-        model.total.min(i32::MAX as u64) as i32
-    } else {
-        model.all_blocks.len() as i32
+    let total = model.total;
+    let key=(*lock(&ORIGIN)).map(|origin|placed_key(&model,origin));
+    let (placed,evicted) = {
+        let cache=lock(&PLACED);
+        let valid=key.is_some() && cache.0.as_ref()==key.as_ref();
+        if valid {(cache.1.len() as u64,cache.1.evicted)}else{(0,false)}
     };
-    let placed = lock(&PLACED).1.len() as i32;
+    let placed=placed.min(total);
     let mut entries: Vec<crate::hud::PanelEntry> = local_materials(host, &model)
         .into_iter()
         .map(|(label, need, have)| crate::hud::PanelEntry {
@@ -4467,19 +4583,21 @@ fn refresh_local_panel(host: &dyn ClientHost) {
     });
     entries.truncate(64);
     let short = entries.iter().filter(|entry| entry.have < entry.need).count();
-    let percent = if total > 0 {
-        (placed as i64 * 100 / total as i64).clamp(0, 100)
-    } else {
-        0
-    };
+    let percent = if total > 0 { placed.saturating_mul(100)/total } else { 0 };
+    // The HUD's bar uses i32; retain the real u64 values in the text and
+    // scale both sides together if an exceptionally large model exceeds it.
+    let bar_total=total.min(i32::MAX as u64) as i32;
+    let bar_placed=if total>0 { ((u128::from(placed)*bar_total as u128)/u128::from(total)) as i32 } else {0};
+    let mode=if model.simplified{"简化预览"}else if evicted{"缓存确认"}else{"已确认"};
     crate::hud::set_local_panel(Some(crate::hud::PanelState {
         visible: true,
-        title: format!("搭建进度 {percent}% · {}", model.name),
-        subtitle: format!("已搭 {placed}/{total} 格 · 缺 {short} 种材料"),
+        title: format!("{mode} {percent}% · {}", model.name),
+        subtitle: format!("确认 {placed}/{total} 格 · 缺 {short} 种材料"),
         entries,
-        placed: placed.min(i32::MAX),
-        total,
+        placed: bar_placed,
+        total: bar_total,
     }));
+
 }
 
 fn draw_materials(host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits: &mut Vec<(Target, [f32; 4])>) {
@@ -6815,7 +6933,7 @@ fn render_ranges_share_inclusive_axis_boundaries(){
 #[test]
 fn textured_selection_counts_only_clipped_runs(){
     let layers=vec![vec![Run{x:2,z:1,len:5,block:0},Run{x:0,z:2,len:3,block:0}];4];
-    let model=Model{name:"fixture".into(),size:[8,4,4],region_boxes:Some(vec![([0,0,0],[7,3,3])]),boxes:build_boxes(&layers),layers,colors:vec![0],palette_models:vec![Some(0)],all_blocks:vec![],first:0,last:3,total:32,simplified:false,materials:vec![],palette:vec!["minecraft:stone".into()],box_cols:HashMap::new()};
+    let model=Model{name:"fixture".into(),size:[8,4,4],region_boxes:Some(vec![([0,0,0],[7,3,3])]),boxes:build_boxes(&layers),layers,colors:vec![0],palette_models:vec![Some(0)],first:0,last:3,total:32,simplified:false,materials:vec![],palette:vec!["minecraft:stone".into()],box_cols:HashMap::new()};
     for (axis,mode,a,b) in [(0,LayerMode::Range,3,5),(1,LayerMode::Above,2,0),(2,LayerMode::Below,1,0),(0,LayerMode::Single,0,0)]{
         let slice=RenderSlice::new(model.size,axis,mode,a,b);
         let want: BTreeSet<_>=model.layers.iter().enumerate().flat_map(|(y,rs)|rs.iter().flat_map(move |r|(r.x..r.x+r.len).map(move |x|(x,y as u16,r.z)))).filter(|&(x,y,z)|slice.contains(x as usize,y as usize,z as usize)).collect();
