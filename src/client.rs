@@ -910,7 +910,6 @@ fn set_status(text: impl Into<String>, bad: bool) {
 
 /// 清掉客户端当前投影的本地虚影/落点/材料与进度缓存（卸载或完工自动卸载共用）
 fn clear_local_blueprint() {
-    capture_layer_range();
     clear_easy_hold();
     *lock(&MODEL) = None;
     MODEL_GEN.fetch_add(1, Ordering::Relaxed);
@@ -1986,7 +1985,9 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
                     && let Some(ui_mut) = lock(&UI).as_mut()
                     && ui_mut.layer == layer
                 {
+                    let before=LayerPrefs::capture(ui_mut);
                     ui_mut.layer = next;
+                    record_layer_edit(before,ui_mut);
                 }
             }
         }
@@ -2181,7 +2182,6 @@ pub fn tick(host: &mut dyn ClientHost) {
 
     let tick_no = TICK_NO.load(Ordering::Relaxed);
     update_layer_scope(host);
-    capture_layer_range();
     if tick_no%20==0{save_view_prefs(host);flush_layer_range(host);}
     // 自动卸载回执：先本地退出灵魂出窍并恢复镜头，再确认服务端清理活动投影
     if AUTO_UNLOAD_HAD_SPIRIT.swap(false, Ordering::Relaxed) {
@@ -2265,9 +2265,8 @@ pub fn tick(host: &mut dyn ClientHost) {
         // The original stores its render range per dimension, not per parsed
         // schematic. Preserve it through reloading and rotation; fall back to
         // legacy server single-Y restoration only when there is no local range.
-        let saved = lock(&LAYER_PREFS).current;
         let legacy = restored.as_ref().map(|r| r.layer).filter(|v| *v >= 0);
-        let pref = saved.unwrap_or_else(|| LayerPrefs::initial(model.first, legacy));
+        let pref = lock(&LAYER_PREFS).select_for_model(model.first,legacy);
         pref.apply(ui, model.size);
         // A different schematic/range never arms automatic placement.
         ui.auto_place = false;
@@ -2287,7 +2286,6 @@ pub fn tick(host: &mut dyn ClientHost) {
     };
     *lock(&STEP) = 1;
     *lock(&MODEL) = Some(model);
-    capture_layer_range();
     MODEL_GEN.fetch_add(1, Ordering::Relaxed);
     *lock(&PREVIEW_SELECT) = None;
     *lock(&PALETTE_STATES) = None;
@@ -3472,6 +3470,19 @@ impl LayerPrefs {
     fn capture(ui:&Ui)->Self {
         Self{axis:ui.layer_axis.min(2),mode:ui.layer_mode,first:ui.layer.min(u16::MAX as usize),last:ui.layer_end.min(u16::MAX as usize)}
     }
+    // Preserve the requested endpoints of untouched controls even when a
+    // transformed/narrow schematic is displaying them clipped at its edge.
+    fn edited(self,before:Self,after:Self)->Self {
+        if before==after{return self}
+        if before.axis!=after.axis{return after}
+        let mut out=self;
+        if before.mode!=after.mode {out.mode=after.mode;}
+        if before.first!=after.first {out.first=after.first;}
+        if before.mode!=after.mode&&after.mode==LayerMode::Range {out.last=out.first;}
+        else if before.last!=after.last {out.last=after.last;}
+        if out.mode==LayerMode::Range&&out.first>out.last{out.last=out.first;}
+        out
+    }
     fn apply(self,ui:&mut Ui,size:[i32;3]) {
         let axis=self.axis.min(2);
         let top=size[axis].saturating_sub(1).max(0) as usize;
@@ -3518,23 +3529,36 @@ fn layer_scope_file(key:&str)->String{
     format!("projection_range_{hash:016x}.cfg")
 }
 #[derive(Default)]
-struct LayerState { key:Option<String>,current:Option<LayerPrefs>,written:Option<LayerPrefs>,write_blocked:bool }
-static LAYER_PREFS:Mutex<LayerState>=Mutex::new(LayerState{key:None,current:None,written:None,write_blocked:false});
-fn capture_layer_range(){
-    if lock(&MODEL).is_none(){return}
-    let pref=lock(&UI).as_ref().map(LayerPrefs::capture);
-    if let Some(pref)=pref{lock(&LAYER_PREFS).current=Some(pref);}
+struct LayerState { key:Option<String>,current:Option<LayerPrefs>,written:Option<LayerPrefs>,write_blocked:bool,dirty:bool }
+impl LayerState {
+    // Loading/rotating only selects an existing request; the initial default
+    // or legacy server value is session state, not an explicit disk edit.
+    fn select_for_model(&mut self,first:usize,legacy:Option<i32>)->LayerPrefs {
+        *self.current.get_or_insert_with(||LayerPrefs::initial(first,legacy))
+    }
+    fn edit(&mut self,before:LayerPrefs,after:LayerPrefs) {
+        if before==after{return}
+        let previous=self.current.unwrap_or(before);
+        let edited=previous.edited(before,after);
+        if edited!=previous {self.current=Some(edited);self.dirty=self.current!=self.written;}
+    }
+    fn pending_write(&self)->Option<LayerPrefs>{
+        if self.write_blocked||!self.dirty||self.current==self.written{None}else{self.current}
+    }
+}
+static LAYER_PREFS:Mutex<LayerState>=Mutex::new(LayerState{key:None,current:None,written:None,write_blocked:false,dirty:false});
+fn record_layer_edit(before:LayerPrefs,ui:&Ui){
+    lock(&LAYER_PREFS).edit(before,LayerPrefs::capture(ui));
 }
 fn flush_layer_range(host:&dyn ClientHost){
     let (key,pref)={
         let state=lock(&LAYER_PREFS);
-        if state.write_blocked||state.current==state.written{return}
-        let (Some(key),Some(pref))=(&state.key,state.current)else{return};
+        let (Some(key),Some(pref))=(&state.key,state.pending_write())else{return};
         (key.clone(),pref)
     };
     if let Ok(path)=ConfigPath::new(&layer_scope_file(&key)) {
         if host.data_files().write(&path,&pref.encode(&key)).is_ok(){
-            let mut s=lock(&LAYER_PREFS);if s.key.as_deref()==Some(&key){s.written=Some(pref);}
+            let mut s=lock(&LAYER_PREFS);if s.key.as_deref()==Some(&key){s.written=Some(pref);s.dirty=s.current!=s.written;}
         }else{
             // Keep dirty state for retry. No claim of success.
             set_status("渲染范围保存失败，将重试。",true);
@@ -3552,7 +3576,7 @@ fn reset_layer_session(){
     }
 }
 fn finish_layer_session(host:&dyn ClientHost){
-    capture_layer_range();flush_layer_range(host);
+    flush_layer_range(host);
     release_spirit_on_level_change(host);
     SPIRIT_AFTER_LOAD.store(false,Ordering::Relaxed);
     AUTO_UNLOAD_HAD_SPIRIT.store(false,Ordering::Relaxed);
@@ -3575,7 +3599,7 @@ fn update_layer_scope(host:&dyn ClientHost){
     {
         let mut s=lock(&LAYER_PREFS);
         s.key=Some(key);s.written=saved;s.write_blocked=blocked;
-        if saved.is_some(){s.current=saved;}
+        if saved.is_some(){s.current=saved;s.dirty=false;}
     }
     if let Some(pref)=saved&&let Some(model)=lock(&MODEL).clone()&&let Some(ui)=lock(&UI).as_mut(){
         pref.apply(ui,model.size);ui.auto_place=false;clear_easy_hold();*lock(&AIM_GHOST)=None;
@@ -5828,16 +5852,22 @@ fn act(host: &mut dyn ClientHost, target: Target) {
                 }
             }
             Btn::Whole => {
+                let has_model=lock(&MODEL).is_some();
                 if let Some(ui) = lock(&UI).as_mut() {
+                    let before=LayerPrefs::capture(ui);
                     ui.layer_mode=ui.layer_mode.next();
                     if ui.layer_mode==LayerMode::Range {ui.layer_end=ui.layer;}
+                    if has_model{record_layer_edit(before,ui);}
                     clear_easy_hold(); *lock(&AIM_GHOST)=None;
                 }
             }
             Btn::LayerAxis => {
+                let has_model=lock(&MODEL).is_some();
                 if let Some(ui)=lock(&UI).as_mut(){
+                    let before=LayerPrefs::capture(ui);
                     ui.layer_axis=(ui.layer_axis+1)%3;
                     ui.layer=0;ui.layer_end=0;
+                    if has_model{record_layer_edit(before,ui);}
                     clear_easy_hold(); *lock(&AIM_GHOST)=None;
                 }
             }
@@ -5846,7 +5876,9 @@ fn act(host: &mut dyn ClientHost, target: Target) {
                     if let Some(ui)=lock(&UI).as_mut(){
                         if ui.layer_mode==LayerMode::Range{
                             let top=model.size[ui.layer_axis].saturating_sub(1).max(0);
+                            let before=LayerPrefs::capture(ui);
                             ui.layer_end=(ui.layer_end as i32+delta).clamp(ui.layer as i32,top) as usize;
+                            record_layer_edit(before,ui);
                             clear_easy_hold(); *lock(&AIM_GHOST)=None;
                         }
                     }
@@ -6310,7 +6342,9 @@ fn step_layer(direction: i32) {
     };
     let top=model.size[ui.layer_axis].saturating_sub(1).max(0);
     let next=(ui.layer as i32+direction).clamp(0,top) as usize;
+    let before=LayerPrefs::capture(ui);
     ui.layer=if ui.layer_mode==LayerMode::Range{next.min(ui.layer_end)}else{next};
+    record_layer_edit(before,ui);
     clear_easy_hold(); *lock(&AIM_GHOST)=None;
 }
 
@@ -6404,4 +6438,30 @@ fn dimension_layer_ranges_roundtrip_and_reject_wrong_scope(){
     assert_eq!(LayerPrefs::decode(&bad,&a),None);
     assert_eq!(LayerPrefs::initial(2,None),LayerPrefs{axis:1,mode:LayerMode::All,first:2,last:2});
     assert_eq!(LayerPrefs::initial(2,Some(7)),LayerPrefs{axis:1,mode:LayerMode::Single,first:7,last:7});
+}
+
+#[test]
+fn clipping_never_overwrites_requested_range_and_real_edits_persist(){
+    let mut ui=Ui::default();
+    let original=LayerPrefs{axis:0,mode:LayerMode::Range,first:4,last:9};
+    let mut state=LayerState{current:Some(original),written:Some(original),..LayerState::default()};
+    for size in [[12,5,3],[3,5,12],[12,5,3]] {
+        ui.auto_place=true;
+        state.select_for_model(0,None).apply(&mut ui,size);
+        assert_eq!((ui.layer,ui.layer_end),if size[0]==3{(2,2)}else{(4,9)});
+        assert_eq!(state.current,Some(original));assert_eq!(state.pending_write(),None);assert!(!ui.auto_place);
+    }
+    // Same clipped boundary press is a no-op. A real edit while narrow
+    // changes only the edited endpoint, not the unseen requested upper bound.
+    state.select_for_model(0,None).apply(&mut ui,[3,5,12]);
+    let clipped=LayerPrefs::capture(&ui);state.edit(clipped,clipped);assert_eq!(state.pending_write(),None);
+    ui.layer=1;state.edit(clipped,LayerPrefs::capture(&ui));
+    let changed=LayerPrefs{first:1,..original};assert_eq!(state.pending_write(),Some(changed));
+    let key=layer_scope_key(Some("regression"),None,"minecraft:overworld").unwrap();
+    let reloaded=LayerPrefs::decode(&changed.encode(&key),&key).unwrap();
+    reloaded.apply(&mut ui,[12,5,3]);assert_eq!((ui.layer,ui.layer_end),(1,9));assert!(!ui.auto_place);
+    let mut fresh=LayerState::default();fresh.select_for_model(0,None);assert_eq!(fresh.pending_write(),None);
+    // Switching axes deliberately resets both endpoints, even from a clipped zero.
+    let before=LayerPrefs::capture(&ui);ui.layer_axis=2;ui.layer=0;ui.layer_end=0;
+    state.edit(before,LayerPrefs::capture(&ui));assert_eq!(state.pending_write(),Some(LayerPrefs{axis:2,mode:LayerMode::Range,first:0,last:0}));
 }
