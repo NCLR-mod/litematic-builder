@@ -1,7 +1,7 @@
 id = "litematic_builder"
 name = "投影搭建器"
-version = "0.27.61"
-description = "0.27.61：恢复独立原理图校验器、分类与精确方块状态对选择、分区高亮。"
+version = "0.27.62"
+description = "0.27.62：恢复原版独立放置限制、真实子区域范围，并修复长方形蓝图旋转缺块。"
 
 
 authors = ["NCLR community"]
@@ -11,5 +11,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 256
 
 [wasm]
-sha512 = "91d8fdf5284d91e682f52baea0cbfe5435b4aace6033d74e5e4661d5d9f99d476d5e87c59605c9801a260db3fdfc7cb4bbe9d9dd04e4126470c3d74be7cc6c47"
+sha512 = "d090f22eac9113ae07c69aacac0f4f8d6b9ad0bc0ccac5251436f3fd04bb2655b38095068603ef7607a3837c13ec02610c785956ec5feb287b6a6b8bdc9cfeeb"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

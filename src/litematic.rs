@@ -28,6 +28,8 @@ pub struct Run {
 
 #[allow(dead_code)]
 pub struct Structure {
+    /// Inclusive sub-region bounds in normalized local coordinates. None means the bounded index is unavailable.
+    pub region_boxes: Option<Vec<([i32;3],[i32;3])>>,
     pub size: [i32; 3],
     /// 全局调色板，元素是方块状态串
     pub palette: Vec<String>,
@@ -127,15 +129,16 @@ fn is_air_or_void(state: &str) -> bool {
     matches!(base, "air" | "cave_air" | "void_air" | "structure_void")
 }
 
-fn region_bounds(pos: [i32; 3], raw: [i32; 3]) -> ([i32; 3], [i32; 3]) {
+fn region_bounds(pos: [i32; 3], raw: [i32; 3]) -> Option<([i32; 3], [i32; 3])> {
     let mut min = [0i32; 3];
     let mut size = [0i32; 3];
     for axis in 0..3 {
         let s = raw[axis];
-        size[axis] = s.abs();
-        min[axis] = if s < 0 { pos[axis] + s + 1 } else { pos[axis] };
+        size[axis] = s.checked_abs()?;
+        min[axis] = if s < 0 { pos[axis].checked_add(s + 1)? } else { pos[axis] };
+        min[axis].checked_add(size[axis])?;
     }
-    (min, size)
+    Some((min, size))
 }
 
 // ── 增量解析器 ────────────────────────────────────────────────────────
@@ -278,6 +281,7 @@ pub struct Parser {
     min_all: [i32; 3],
     max_all: [i32; 3],
     regions: usize,
+    region_boxes: Option<Vec<([i32;3],[i32;3])>>,
     regions_done: usize,
     saw_regions: bool,
     size: [i32; 3],
@@ -311,6 +315,7 @@ impl Parser {
             min_all: [i32::MAX; 3],
             max_all: [i32::MIN; 3],
             regions: 0,
+            region_boxes: Some(Vec::new()),
             regions_done: 0,
             saw_regions: false,
             size: [0; 3],
@@ -578,7 +583,13 @@ impl Parser {
                         .scratch
                         .raw_size
                         .ok_or_else(|| "区域缺少 Size".to_string())?;
-                    let (min, size) = region_bounds(pos, raw);
+                    let (min, size) = region_bounds(pos, raw).ok_or("区域坐标溢出")?;
+                    if size.iter().all(|&v|v>0){
+                        if let Some(boxes)=self.region_boxes.as_mut(){
+                            if boxes.len()<4096{boxes.push((min,std::array::from_fn(|a|min[a]+size[a]-1)));}
+                            else{self.region_boxes=None;}
+                        }
+                    }
                     for axis in 0..3 {
                         self.min_all[axis] = self.min_all[axis].min(min[axis]);
                         self.max_all[axis] = self.max_all[axis].max(min[axis] + size[axis]);
@@ -707,18 +718,21 @@ impl Parser {
             return Err("投影里没有任何区域".to_string());
         }
         let size = [
-            (self.max_all[0] - self.min_all[0]).max(0),
-            (self.max_all[1] - self.min_all[1]).max(0),
-            (self.max_all[2] - self.min_all[2]).max(0),
+            self.max_all[0].checked_sub(self.min_all[0]).ok_or("投影坐标跨度溢出")?,
+            self.max_all[1].checked_sub(self.min_all[1]).ok_or("投影坐标跨度溢出")?,
+            self.max_all[2].checked_sub(self.min_all[2]).ok_or("投影坐标跨度溢出")?,
         ];
         if size.iter().any(|s| *s <= 0) {
             return Err("投影尺寸为 0".to_string());
         }
-        if size[0] > i32::from(u16::MAX) || size[2] > i32::from(u16::MAX) {
+        if size.iter().any(|&v|v>i32::from(u16::MAX)) {
             return Err(format!(
-                "投影水平尺寸过大（{}×{}），单轴上限 65535 格",
-                size[0], size[2]
+                "投影尺寸过大（{}×{}×{}），单轴上限 65535 格",
+                size[0], size[1], size[2]
             ));
+        }
+        if let Some(boxes)=self.region_boxes.as_mut(){
+            for (lo,hi) in boxes.iter_mut(){for a in 0..3{lo[a]-=self.min_all[a];hi[a]-=self.min_all[a];}}
         }
         self.size = size;
         self.layers = vec![Vec::new(); size[1] as usize];
@@ -734,7 +748,7 @@ impl Parser {
         };
         let local_palette = self.scratch.palette.take().unwrap_or_default();
         let longs = self.scratch.longs.take().unwrap_or_default();
-        let (rmin, rsize) = region_bounds(pos, raw);
+        let (rmin, rsize) = region_bounds(pos, raw).ok_or("区域坐标溢出")?;
         if rsize.iter().any(|s| *s <= 0) || local_palette.is_empty() || longs.is_empty() {
             return Ok(());
         }
@@ -838,6 +852,7 @@ impl Parser {
                 palette: std::mem::take(&mut self.palette),
                 layers: std::mem::take(&mut self.layers),
                 regions: self.regions,
+                region_boxes: self.region_boxes.take(),
                 blocks: self.blocks,
             });
             self.palette_map.clear();
@@ -929,6 +944,10 @@ pub fn transform_state(state: &str, rot: u8, mirror: bool) -> String {
 
 /// 对整份投影做镜像 + 旋转（先镜像再顺时针旋转 rot*90°）。方块状态朝向同步变换。
 /// 奇数旋转会把原 X 向连续段拆成单格段（几何上变为 Z 向），属预期代价。
+fn transform_xz(x:i32,z:i32,w:i32,d:i32,rot:u8,mirror:bool)->(i32,i32){
+    let mx=if mirror{w-1-x}else{x};
+    match rot&3{1=>(d-1-z,mx),2=>(w-1-mx,d-1-z),3=>(z,w-1-mx),_=>(mx,z)}
+}
 pub fn transform(mut s: Structure, rot: u8, mirror: bool) -> Structure {
     let rot = rot & 3;
     if rot == 0 && !mirror {
@@ -941,23 +960,25 @@ pub fn transform(mut s: Structure, rot: u8, mirror: bool) -> Structure {
     let d = s.size[2].max(1);
     let new_size = if rot & 1 == 1 { [s.size[2], s.size[1], s.size[0]] } else { s.size };
     let nw = new_size[0].max(1) as usize;
+    let nd = new_size[2].max(1) as usize;
+    if let Some(boxes)=s.region_boxes.as_mut(){
+        for (lo,hi) in boxes{
+            let a=transform_xz(lo[0],lo[2],w,d,rot,mirror);
+            let b=transform_xz(hi[0],hi[2],w,d,rot,mirror);
+            lo[0]=a.0.min(b.0);lo[2]=a.1.min(b.1);hi[0]=a.0.max(b.0);hi[2]=a.1.max(b.1);
+        }
+    }
     let old_layers = std::mem::take(&mut s.layers);
     let mut layers: Vec<Vec<Run>> = Vec::with_capacity(old_layers.len());
     for layer in old_layers {
-        let mut rows: Vec<Vec<Run>> = vec![Vec::new(); d as usize];
+        let mut rows: Vec<Vec<Run>> = vec![Vec::new(); nd];
         for run in layer {
             let len = run.len as i32;
             for j in 0..len {
                 let ox = run.x as i32 + j;
                 let oz = run.z as i32;
-                let mx = if mirror { w - 1 - ox } else { ox };
-                let (nx, nz) = match rot {
-                    1 => (d - 1 - oz, mx),
-                    2 => (w - 1 - mx, d - 1 - oz),
-                    3 => (oz, w - 1 - mx),
-                    _ => (mx, oz),
-                };
-                if nx < 0 || nx >= nw as i32 || nz < 0 || nz >= d as i32 { continue; }
+                let (nx,nz)=transform_xz(ox,oz,w,d,rot,mirror);
+                if nx < 0 || nx >= nw as i32 || nz < 0 || nz >= nd as i32 { continue; }
                 rows[nz as usize].push(Run { x: nx as u16, z: nz as u16, len: 1, block: run.block });
             }
         }
@@ -1007,4 +1028,23 @@ pub fn parse_shared(bytes: Arc<Vec<u8>>) -> Result<Structure, String> {
 
 pub fn parse(bytes: &[u8]) -> Result<Structure, String> {
     parse_shared(Arc::new(bytes.to_vec()))
+}
+
+#[cfg(test)]
+#[test]
+fn rectangular_rotation_keeps_far_cells_and_each_region_bounds(){
+    for rot in 0..4{for mirror in [false,true]{
+        let input=Structure{size:[8,1,3],palette:vec!["minecraft:stone".into()],
+            layers:vec![vec![Run{x:6,z:2,len:2,block:0},Run{x:0,z:0,len:1,block:0}]],
+            regions:2,region_boxes:Some(vec![([0,0,0],[0,0,0]),([6,0,2],[7,0,2])]),blocks:3};
+        let out=transform(input,rot,mirror);
+        let cells:std::collections::BTreeSet<_>=out.layers[0].iter().flat_map(|r|(r.x..r.x+r.len).map(move |x|[i32::from(x),0,i32::from(r.z)])).collect();
+        assert_eq!(cells.len(),3);
+        let boxes=out.region_boxes.unwrap();
+        assert_eq!(boxes.len(),2);
+        for (lo,hi) in boxes{assert!((0..3).all(|a|lo[a]>=0&&hi[a]<out.size[a]&&lo[a]<=hi[a]));for x in lo[0]..=hi[0]{for z in lo[2]..=hi[2]{assert!(cells.contains(&[x,0,z]));}}}
+    }}
+    assert_eq!(region_bounds([10,4,12],[-3,2,1]),Some(([8,4,12],[3,2,1])));
+    assert!(region_bounds([0,0,0],[i32::MIN,1,1]).is_none());
+    assert!(region_bounds([i32::MAX,0,0],[1,1,1]).is_none());
 }

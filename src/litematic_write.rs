@@ -185,5 +185,7 @@ mod tests {
         let grid = vec![0u16, 1, 0, 1];
         let bytes = build_litematic("t", 3955, [2, 1, 2], &["minecraft:air".into(), "minecraft:stone".into()], &grid);
         assert!(!bytes.is_empty());
+        let parsed=crate::litematic::parse(&bytes).expect("real saved blueprint must parse");
+        assert_eq!(parsed.region_boxes,Some(vec![([0,0,0],[1,0,1])]));
     }
 }

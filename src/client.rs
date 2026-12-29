@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use mod_api::prelude::*;
 use mod_api::{
-    BlockState, BlockFace, ClipBlock, ClipFluid, Camera, CameraPoseEvent, CameraType, CameraTypeCycleEvent, ClientHost, ClientTickPostEvent, EntityRef, Hand, LevelRef, HostBlockStates, InteractionAttempt, InteractionKey, InteractionKeyMappingTriggeredEvent, ItemKey, ConfigPath, ConfigEntryKind, ConfigFiles, DrawContext, Flow, GuiLayer, GuiLayerDrawEvent,
+    BlockState, BlockFace, ClipBlock, ClipFluid, CrosshairTarget, Camera, CameraPoseEvent, CameraType, CameraTypeCycleEvent, ClientHost, ClientTickPostEvent, EntityRef, Hand, LevelRef, HostBlockStates, InteractionAttempt, InteractionKey, InteractionKeyMappingTriggeredEvent, ItemKey, ConfigPath, ConfigEntryKind, ConfigFiles, DrawContext, Flow, GuiLayer, GuiLayerDrawEvent,
     GuiLayerPlacement, GuiRenderPostEvent, MouseScrollingEvent, MovementInputEvent, RegisterGuiLayersEvent, SubmitCustomGeometryEvent, Text,
     ModelInstance, ModelRef, TouchInputEvent, WorldDepth, WorldLine, WorldQuad,
     LightCoords, Overlay,
@@ -104,6 +104,7 @@ struct GhostBox {
 struct Model {
     name: String,
     size: [i32; 3],
+    region_boxes: Option<Vec<([i32;3],[i32;3])>>,
     layers: Vec<Vec<Run>>,
     /// 调色板每一项的预览颜色（0xRRGGBB）
     colors: Vec<u32>,
@@ -223,6 +224,7 @@ struct Ui {
     /// 手持与虚影对应的方块时，准星指着就自动放上去
     auto_place: bool,
     auto_use_hold: bool,
+    placement_restriction: bool,
     main_page: u8,
     /// 分层搭建：当前层全部放完后自动翻到下一层继续自动放置
     auto_layer: bool,
@@ -289,6 +291,7 @@ impl Default for Ui {
             slow: false,
             auto_place: false,
             auto_use_hold: true,
+            placement_restriction: false,
             main_page: 0,
             auto_layer: true,
         }
@@ -880,6 +883,7 @@ enum Target {
     AutoSlow,
     AutoPlaceToggle,
     AutoUseMode,
+    PlacementRestriction,
     QuickBuild,
     ChestBuild,
     MatIgnore(usize),
@@ -1505,6 +1509,7 @@ fn build_model(name: &str, structure: crate::litematic::Structure, simplified: b
     Model {
         name: name.to_string(),
         size: structure.size,
+        region_boxes: structure.region_boxes,
         layers,
         colors,
         boxes,
@@ -2708,6 +2713,91 @@ pub fn camera_type_cycle(_host: &mut dyn ClientHost, event: &mut CameraTypeCycle
     }
 }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum RestrictionReason{Occupied,OutsideLayer,Air,WrongMaterial}
+impl RestrictionReason{
+ fn label(self)->&'static str{match self{
+    Self::Occupied=>"放置限制：目标格已经被占用",
+    Self::OutsideLayer=>"放置限制：目标不在当前渲染层",
+    Self::Air=>"放置限制：蓝图此处为空",
+    Self::WrongMaterial=>"放置限制：手持材料与蓝图不符",
+ }}
+}
+fn local_cell(pos:[i32;3], origin:[i32;3])->Option<[i32;3]>{
+ Some([pos[0].checked_sub(origin[0])?,pos[1].checked_sub(origin[1])?,pos[2].checked_sub(origin[2])?])
+}
+fn near_regions(boxes:&[([i32;3],[i32;3])],local:[i32;3])->bool{
+ boxes.iter().any(|(lo,hi)|(0..3).all(|a|i64::from(local[a])>=i64::from(lo[a])-2&&i64::from(local[a])<=i64::from(hi[a])+2))
+}
+fn restricted_cell<T:PartialEq>(near:bool,in_layer:bool,empty_space:bool,required:Option<T>,held:T)->Option<RestrictionReason>{
+ if !near{return None}
+ if !empty_space{return Some(RestrictionReason::Occupied)}
+ if !in_layer{return Some(RestrictionReason::OutsideLayer)}
+ match required{None=>Some(RestrictionReason::Air),Some(item)if item!=held=>Some(RestrictionReason::WrongMaterial),_=>None}
+}
+fn in_manual_slice(ui:&Ui,model:&Model,local:[i32;3])->bool{
+ if ui.layer_mode==LayerMode::All{return true}
+ let slice=ui.slice(model);let v=i64::from(local[slice.axis]);v>=slice.min as i64&&v<=slice.max as i64
+}
+fn restricted_palette_at(model:&Model,local:[i32;3])->Option<u16>{
+ if !(0..3).all(|a|local[a]>=0&&local[a]<model.size[a]){return None}
+ ghost_block_at(model,local[0]as u16,local[1]as u16,local[2]as u16)
+}
+// A second real click can complete an intended double slab; other occupied
+// cells are not overwritten. Only the actual slab item and permitted face count.
+fn slab_merges(text:&str,held_block:bool,face:[i32;3],relative_y:f64)->bool{
+ if !held_block||!text.split('[').next().unwrap_or("").ends_with("_slab"){return false}
+ match state_property(text,"type"){
+   Some("bottom")=>face==[0,1,0]||(face[1]==0&&relative_y>0.5),
+   Some("top")=>face==[0,-1,0]||(face[1]==0&&relative_y<=0.5),
+   _=>false,
+ }
+}
+fn manual_restriction(host:&dyn ClientHost,ui:&Ui,hand:Hand)->Option<RestrictionReason>{
+ let model=lock(&MODEL).clone()?;
+ if model.simplified{return None} // never treat truncated schematic data as air
+ let boxes=model.region_boxes.as_deref()?;
+ let origin=(*lock(&ORIGIN))?;
+ let player=host.local_player()?;
+ let living=host.living(player.entity())?;
+ let held=living.hand_item(host,hand)?;
+ let item=held.item();
+ if held.count()<=0{return None}
+ let placed_block=host.item_block(item);
+ let fluid_bucket=placed_block.is_none()&&[crate::hud::resolve_key_pub(host,"minecraft:water"),crate::hud::resolve_key_pub(host,"minecraft:lava")].into_iter().flatten().any(|id|id==item);
+ if placed_block.is_none()&&!fluid_bucket{return None}
+ let CrosshairTarget::Block{pos,state,hit,..}=host.crosshair_target()?else{return None};
+ let level=player.entity().level(host)?;
+ let clicked=[pos.x,pos.y,pos.z];
+ if !level.is_loaded(host,clicked){return None}
+ let actual=level.block_state(host,clicked)?;
+ if actual!=state{return None}
+ // Do not prevent ordinary use of containers, doors, stations or other
+ // known interactive blocks; sneak-place still gets the restriction.
+ if !host.mapping("key.sneak").ok().flatten().is_some_and(|m|m.down)
+    && (support_is_interactive(&state.block().id(host))||host.block_states().has_block_entity(state)==Some(true)){return None}
+ let replaceable=host.block_states().replaceable(actual)?;
+ let current_text=host.block_state_string(actual)?;
+ let merged=slab_merges(&current_text,placed_block==Some(actual.block()),hit.face,hit.point[1]-f64::from(clicked[1]));
+ let target=if replaceable||merged{clicked}else{
+    if hit.face.iter().map(|v|v.abs()).sum::<i32>()!=1{return None}
+    [clicked[0].checked_add(hit.face[0])?,clicked[1].checked_add(hit.face[1])?,clicked[2].checked_add(hit.face[2])?]
+ };
+ let local=local_cell(target,origin)?;
+ if !near_regions(boxes,local){return None}
+ if !level.is_loaded(host,target){return None}
+ let state_at=level.block_state(host,target)?;
+ let text=host.block_state_string(state_at)?;
+ let desired=restricted_palette_at(&model,local);
+ let desired_text=desired.and_then(|i|model.palette.get(i as usize));
+ let merge_allowed=merged&&desired_text.is_some_and(|t|state_property(t,"type")==Some("double")&&t.split('[').next()==current_text.split('[').next());
+ let vacant=host.block_states().replaceable(state_at)?||crate::is_fluid_state(&text)||merge_allowed;
+ let within_layer=in_manual_slice(ui,&model,local);
+ let required=desired.and_then(|i|palette_item_list(host,&model).get(i as usize).copied().flatten());
+ if desired.is_some()&&required.is_none()&&within_layer&&vacant{return Some(RestrictionReason::WrongMaterial)}
+ restricted_cell(true,within_layer,vacant,required,item)
+}
+
 /// 灵魂出窍期间屏蔽挖/放方块等交互，避免手滑动到世界。
 pub fn interaction_triggered(host:&mut dyn ClientHost,event: &mut InteractionKeyMappingTriggeredEvent) -> Flow {
     if lock(&SPIRIT).is_some() {
@@ -2719,8 +2809,9 @@ pub fn interaction_triggered(host:&mut dyn ClientHost,event: &mut InteractionKey
     // proceed; do not arm just by moving the view during that hold.
     if event.key!=InteractionKey::Use{return Flow::Continue}
     let ui=lock(&UI).clone().unwrap_or_default();
-    if !ui.auto_place||!ui.auto_use_hold||ui.screen!=Screen::Closed||!ui.preview||!ui.show_blocks||!host.playing(){return Flow::Continue}
-    if event.attempt==InteractionAttempt::Press {
+    if ui.screen!=Screen::Closed||!ui.preview||!host.playing(){return Flow::Continue}
+    if ui.auto_place&&ui.auto_use_hold&&ui.show_blocks {
+    if event.attempt==InteractionAttempt::Press && event.hand==Hand::Main {
         let target=(||{
             let model=lock(&MODEL).clone()?;
             let origin=current_origin(host,&model)?;
@@ -2735,6 +2826,14 @@ pub fn interaction_triggered(host:&mut dyn ClientHost,event: &mut InteractionKey
     if *lock(&EASY_HOLD)==Some(true){
         event.swing_hand=false;
         return Flow::Cancel;
+    }
+    }
+    if ui.placement_restriction {
+        if let Some(reason)=manual_restriction(host,&ui,event.hand){
+            if event.attempt==InteractionAttempt::Press{let _=host.show_action_bar(Text::literal(reason.label()));}
+            event.swing_hand=false;
+            return Flow::Cancel;
+        }
     }
     Flow::Continue
 }
@@ -3708,14 +3807,15 @@ const LAYOUT_FILE: &str = "ui_layout.txt";
 const VISUAL_PREFS_FILE:&str="projection_view_v1.cfg";
 static PREFS_LAST:Mutex<Option<[u8;7]>>=Mutex::new(None);
 fn view_prefs(ui:&Ui)->[u8;7]{
- let bits=u8::from(ui.show_blocks)|(u8::from(ui.show_verifier)<<1)|(u8::from(ui.show_outline)<<2)|(u8::from(ui.show_info)<<3)|(u8::from(ui.show_material_hud)<<4)|(u8::from(ui.original_colors)<<5)|(u8::from(ui.auto_use_hold)<<6);
- [b'L',b'P',b'V',b'1',bits,ui.alpha_slot.min(2),u8::from(ui.auto_layer)]
+ let bits=u8::from(ui.show_blocks)|(u8::from(ui.show_verifier)<<1)|(u8::from(ui.show_outline)<<2)|(u8::from(ui.show_info)<<3)|(u8::from(ui.show_material_hud)<<4)|(u8::from(ui.original_colors)<<5)|(u8::from(ui.auto_use_hold)<<6)|(u8::from(ui.placement_restriction)<<7);
+ [b'L',b'P',b'V',b'2',bits,ui.alpha_slot.min(2),u8::from(ui.auto_layer)]
 }
 fn apply_view_prefs(ui:&mut Ui,bytes:&[u8])->bool{
  let Ok(a)=<[u8;7]>::try_from(bytes)else{return false};
- if &a[..4]!=b"LPV1"||a[4]&0x80!=0||a[5]>2||a[6]>1{return false}
+ let old=&a[..4]==b"LPV1";
+ if (!old&&&a[..4]!=b"LPV2")||(old&&a[4]&0x80!=0)||a[5]>2||a[6]>1{return false}
  let bits=a[4];ui.show_blocks=bits&1!=0;ui.show_verifier=bits&2!=0;ui.show_outline=bits&4!=0;ui.show_info=bits&8!=0;
- ui.show_material_hud=bits&16!=0;ui.original_colors=bits&32!=0;ui.auto_use_hold=bits&64!=0;ui.alpha_slot=a[5];ui.auto_layer=a[6]!=0;
+ ui.show_material_hud=bits&16!=0;ui.original_colors=bits&32!=0;ui.auto_use_hold=bits&64!=0;ui.placement_restriction=!old&&bits&128!=0;ui.alpha_slot=a[5];ui.auto_layer=a[6]!=0;
  true
 }
 fn load_view_prefs(host:&dyn ClientHost){
@@ -4614,6 +4714,9 @@ fn draw_auto(draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits:
         (Target::AutoStart,"开启并返回".into()),
     ],hits);
     y += 32.;
+    if y+20.<height{
+        draw_buttons(draw,x,y,col_w,&[(Target::PlacementRestriction,format!("放置限制：{}",if ui.placement_restriction{"开"}else{"关"}))],hits);y+=28.;
+    }
     if y+13. < height{
         text_line(draw,if ui.auto_use_hold{"简易放置：按住实际使用键瞄准虚影，从真实背包选择对应方块。"}else{"扩展模式：手持方块注视或靠近准星虚影即可放置。"},0xFFA8A8A8,x,col_w,&mut y);
     }
@@ -5040,8 +5143,8 @@ fn draw_config(draw:&mut dyn DrawContext,width:f32,height:f32,ui:&Ui,hits:&mut V
  match ui.config_tab{
   0=>{
    draw_buttons(draw,x,y,w,&[(Target::AutoPlaceToggle,format!("简易放置：{}",on(ui.auto_place))),(Target::AutoUseMode,if ui.auto_use_hold{"触发：使用键".into()}else{"触发：注视".into()})],hits);y+=28.;
-   draw_buttons(draw,x,y,w,&[(Target::Button(Btn::AutoLayer),if ui.single_y(){format!("自动升层：{}",on(ui.auto_layer))}else{"自动升层：仅Y单层".into()})],hits);y+=28.;
-   if y+14.<height{text_line(draw,"自动放置不会随配置文件自动开启。",0xFFA8A8A8,x,w,&mut y);}
+   draw_buttons(draw,x,y,w,&[(Target::Button(Btn::AutoLayer),if ui.single_y(){format!("自动升层：{}",on(ui.auto_layer))}else{"自动升层：仅Y单层".into()}),(Target::PlacementRestriction,format!("放置限制：{}",on(ui.placement_restriction)))],hits);y+=28.;
+   if y+14.<height{text_line(draw,"放置限制只拦截错误手动放置，不自动取材。",0xFFA8A8A8,x,w,&mut y);}
   }
   1=>{
    draw_buttons(draw,x,y,w,&[(Target::ConfigToggle(3),format!("方块信息：{}",on(ui.show_info))),(Target::ConfigToggle(4),format!("材料HUD：{}",on(ui.show_material_hud)))],hits);y+=28.;
@@ -5739,6 +5842,12 @@ fn act(host: &mut dyn ClientHost, target: Target) {
                     if on { "已开启逐格搭建：每次只放 1 格，创造模式也可测试" } else { "已关闭逐格搭建：恢复快速整栋生成" },
                     false,
                 );
+            }
+        }
+        Target::PlacementRestriction => {
+            if let Some(ui)=lock(&UI).as_mut(){
+                ui.placement_restriction=!ui.placement_restriction;
+                set_status(if ui.placement_restriction{"放置限制已开启：只拦截区域附近错误手动放置"}else{"放置限制已关闭"},false);
             }
         }
         Target::AutoUseMode => {
@@ -6574,7 +6683,7 @@ fn render_ranges_share_inclusive_axis_boundaries(){
 #[test]
 fn textured_selection_counts_only_clipped_runs(){
     let layers=vec![vec![Run{x:2,z:1,len:5,block:0},Run{x:0,z:2,len:3,block:0}];4];
-    let model=Model{name:"fixture".into(),size:[8,4,4],boxes:build_boxes(&layers),layers,colors:vec![0],palette_models:vec![Some(0)],all_blocks:vec![],first:0,last:3,total:32,simplified:false,materials:vec![],palette:vec!["minecraft:stone".into()],box_cols:HashMap::new()};
+    let model=Model{name:"fixture".into(),size:[8,4,4],region_boxes:Some(vec![([0,0,0],[7,3,3])]),boxes:build_boxes(&layers),layers,colors:vec![0],palette_models:vec![Some(0)],all_blocks:vec![],first:0,last:3,total:32,simplified:false,materials:vec![],palette:vec!["minecraft:stone".into()],box_cols:HashMap::new()};
     for (axis,mode,a,b) in [(0,LayerMode::Range,3,5),(1,LayerMode::Above,2,0),(2,LayerMode::Below,1,0),(0,LayerMode::Single,0,0)]{
         let slice=RenderSlice::new(model.size,axis,mode,a,b);
         let want: BTreeSet<_>=model.layers.iter().enumerate().flat_map(|(y,rs)|rs.iter().flat_map(move |r|(r.x..r.x+r.len).map(move |x|(x,y as u16,r.z)))).filter(|&(x,y,z)|slice.contains(x as usize,y as usize,z as usize)).collect();
@@ -6587,9 +6696,10 @@ fn textured_selection_counts_only_clipped_runs(){
 #[cfg(test)]
 #[test]
 fn original_config_preferences_roundtrip_without_arming_placement(){
- let mut src=Ui::default();src.show_blocks=false;src.show_material_hud=false;src.show_outline=false;src.show_info=false;src.alpha_slot=2;src.auto_layer=false;src.auto_use_hold=false;src.original_colors=false;src.auto_place=true;
+ let mut src=Ui::default();src.show_blocks=false;src.show_material_hud=false;src.show_outline=false;src.show_info=false;src.alpha_slot=2;src.auto_layer=false;src.auto_use_hold=false;src.original_colors=false;src.auto_place=true;src.placement_restriction=true;
  let bytes=view_prefs(&src);let mut next=Ui::default();assert!(apply_view_prefs(&mut next,&bytes));assert_eq!(view_prefs(&next),bytes);assert!(!next.auto_place);
- let mut invalid=bytes;invalid[4]|=0x80;assert!(!apply_view_prefs(&mut next,&invalid));assert_eq!(view_prefs(&next),bytes);
+ let mut invalid=bytes;invalid[3]=b'1';assert!(!apply_view_prefs(&mut next,&invalid));assert_eq!(view_prefs(&next),bytes);
+ let mut legacy=bytes;legacy[3]=b'1';legacy[4]&=127;assert!(apply_view_prefs(&mut next,&legacy));assert!(!next.placement_restriction);
  assert!(!apply_view_prefs(&mut next,&bytes[..6]));
  assert_eq!(verifier_color(0,true),(0x33B3E6,0x2C));
  assert_eq!(verifier_color(1,true),(0xFF3333,0x4C));
@@ -6690,4 +6800,24 @@ fn clipping_never_overwrites_requested_range_and_real_edits_persist(){
     // Switching axes deliberately resets both endpoints, even from a clipped zero.
     let before=LayerPrefs::capture(&ui);ui.layer_axis=2;ui.layer=0;ui.layer_end=0;
     state.edit(before,LayerPrefs::capture(&ui));assert_eq!(state.pending_write(),Some(LayerPrefs{axis:2,mode:LayerMode::Range,first:0,last:0}));
+}
+
+#[cfg(test)]
+#[test]
+fn manual_placement_restriction_respects_real_subregions_and_layer(){
+ let boxes=vec![([0,0,0],[5,3,5]),([30,0,0],[32,3,5])];
+ assert!(near_regions(&boxes,[-2,1,0]));
+ assert!(!near_regions(&boxes,[-3,1,0]));
+ assert!(!near_regions(&boxes,[17,1,0]));
+ assert!(near_regions(&boxes,[28,1,0]));
+ assert_eq!(local_cell([-22,80,5],[-25,78,6]),Some([3,2,-1]));
+ assert_eq!(restricted_cell(false,false,false,None,1),None);
+ assert_eq!(restricted_cell(true,true,false,Some(1),1),Some(RestrictionReason::Occupied));
+ assert_eq!(restricted_cell(true,false,true,Some(1),1),Some(RestrictionReason::OutsideLayer));
+ assert_eq!(restricted_cell(true,true,true,None,1),Some(RestrictionReason::Air));
+ assert_eq!(restricted_cell(true,true,true,Some(2),1),Some(RestrictionReason::WrongMaterial));
+ assert_eq!(restricted_cell(true,true,true,Some(1),1),None);
+ assert!(slab_merges("minecraft:stone_slab[type=bottom,waterlogged=false]",true,[0,1,0],0.5));
+ assert!(!slab_merges("minecraft:stone_slab[type=bottom,waterlogged=false]",true,[0,-1,0],0.0));
+ assert!(!slab_merges("minecraft:stone_slab[type=double,waterlogged=false]",true,[0,1,0],1.0));
 }
