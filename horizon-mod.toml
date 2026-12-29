@@ -1,7 +1,7 @@
 id = "litematic_builder"
 name = "投影搭建器"
-version = "0.27.54"
-description = """0.27.54：灵魂出窍调整位置改为纯客户端自由相机（与「灵魂出窍」模组同原理：第三人称镜头覆盖+无碰撞飞行+本体原地不动），不再依赖服务端切旁观，任何服务器/个人存档都能直接使用。"""
+version = "0.27.55"
+description = "0.27.55：原版双列菜单、放置配置及简易放置（实际使用键、真实背包取材、仅准星虚影）；保留原搭建扩展。"
 
 
 authors = ["NCLR community"]
@@ -11,5 +11,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 256
 
 [wasm]
+sha512 = "dcd6d4e18c6793d471201ba08479517d15770dae1467e647da6326f090d07830eed7b6a3c5e5b482432a5f5e4ec0cffd8ef007d61fa2cc17ee694032e9f0de1d"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
-sha512 = "e6419af978a53cd1d31a31f50de32381989cab6604a2708a38a37cc6fd96d27c250d7f348b43138d3a4c083304c6d4de9a0264739d2d025b5246a9698de475a9"

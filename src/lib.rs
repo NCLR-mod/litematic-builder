@@ -4225,10 +4225,10 @@ impl Hooks for LitematicBuilder {
 
     fn interaction_key_mapping_triggered(
         &self,
-        _: &mut dyn ClientHost,
+        host: &mut dyn ClientHost,
         event: &mut mod_api::InteractionKeyMappingTriggeredEvent,
     ) -> Flow {
-        client::interaction_triggered(event)
+        client::interaction_triggered(host,event)
     }
 
     fn client_level_load(&self, host: &mut dyn ClientHost, event: &mut ClientLevelLoadEvent<'_>) {

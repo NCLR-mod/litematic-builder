@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use mod_api::prelude::*;
 use mod_api::{
-    BlockState, Camera, CameraPoseEvent, CameraType, CameraTypeCycleEvent, ClientHost, ClientTickPostEvent, EntityRef, Hand, LevelRef, HostBlockStates, InteractionKeyMappingTriggeredEvent, ItemKey, ConfigPath, ConfigEntryKind, ConfigFiles, DrawContext, Flow, GuiLayer, GuiLayerDrawEvent,
+    BlockState, ClipBlock, ClipFluid, Camera, CameraPoseEvent, CameraType, CameraTypeCycleEvent, ClientHost, ClientTickPostEvent, EntityRef, Hand, LevelRef, HostBlockStates, InteractionAttempt, InteractionKey, InteractionKeyMappingTriggeredEvent, ItemKey, ConfigPath, ConfigEntryKind, ConfigFiles, DrawContext, Flow, GuiLayer, GuiLayerDrawEvent,
     GuiLayerPlacement, GuiRenderPostEvent, MouseScrollingEvent, MovementInputEvent, RegisterGuiLayersEvent, SubmitCustomGeometryEvent, Text,
     ModelInstance, ModelRef, TouchInputEvent, WorldDepth, WorldLine, WorldQuad,
     LightCoords, Overlay, SoundPlay, SoundSource,
@@ -51,6 +51,7 @@ static SERVER_DIM: Mutex<Option<String>> = Mutex::new(None);
 /// 客户端进入新世界/新服务器：从标题/断开后加入时清掉上一局的「服务端已装模组」标记，
 /// 否则单机玩过再进远程原版服会继续走服务端通道，自动放置发包回退永远不触发。
 pub fn on_client_level_load(host: &dyn ClientHost, dimension: &str) {
+    clear_easy_hold();
     let mut dim = lock_server_dim();
     if dim.is_none() {
         SERVER_HERE.store(false, Ordering::Relaxed);
@@ -168,6 +169,8 @@ struct Ui {
     slow: bool,
     /// 手持与虚影对应的方块时，准星指着就自动放上去
     auto_place: bool,
+    auto_use_hold: bool,
+    main_page: u8,
     /// 分层搭建：当前层全部放完后自动翻到下一层继续自动放置
     auto_layer: bool,
 }
@@ -217,7 +220,9 @@ impl Default for Ui {
             hide_full: false,
             replace_target: String::new(),
             slow: false,
-            auto_place: true,
+            auto_place: false,
+            auto_use_hold: true,
+            main_page: 0,
             auto_layer: true,
         }
     }
@@ -403,6 +408,79 @@ static AIM_TICK: Mutex<u32> = Mutex::new(u32::MAX);
 static AUTO_CREDIT: Mutex<u32> = Mutex::new(0);
 /// 原版 Minecraft.handleKeybinds 按住右键的间隔：放置后 use_delay = 4，即每 4 tick 放 1 格（约 5 格/秒）
 static AUTO_COOLDOWN: Mutex<u32> = Mutex::new(0);
+// Easy Place is armed by the initial use press on an actual visible schematic
+// cell, not by later sweeping a held mouse button across a blueprint.
+static EASY_HOLD: Mutex<Option<bool>> = Mutex::new(None);
+static EASY_PICK_SENT: Mutex<Option<u32>> = Mutex::new(None);
+fn clear_easy_hold(){*lock(&EASY_HOLD)=None;*lock(&EASY_PICK_SENT)=None;}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum PickPlan{Ready,Select(u8),Swap(u8,u8),Missing}
+fn plan_pick<T:Copy+PartialEq>(items:&[Option<T>],selected:u8,required:T)->PickPlan{
+    let sel=usize::from(selected);
+    if sel>=9||items.len()<36{return PickPlan::Missing}
+    if items[sel]==Some(required){return PickPlan::Ready}
+    if let Some(i)=items[..9].iter().position(|v|*v==Some(required)){return PickPlan::Select(i as u8)}
+    let Some(i)=items[9..36].iter().position(|v|*v==Some(required))else{return PickPlan::Missing};
+    let dst=if items[sel].is_none(){sel}else{items[..9].iter().position(Option::is_none).unwrap_or(sel)};
+    PickPlan::Swap((i+9)as u8,dst as u8)
+}
+fn easy_pick_ready(host:&mut dyn ClientHost,required:ItemKey,tick:u32)->bool{
+    if lock(&EASY_PICK_SENT).is_some_and(|sent|tick.wrapping_sub(sent)<2){return false}
+    let (Some(inv),Some(selected))=(host.local_inventory(),host.local_selected_slot())else{return false};
+    let items:Vec<_>=inv.iter().map(|v|v.as_ref().filter(|st|st.count()>0).map(|st|st.item())).collect();
+    match plan_pick(&items,selected,required){
+        PickPlan::Ready=>held_item_key(host)==Some(required),
+        PickPlan::Missing=>false,
+        PickPlan::Select(slot)=>{
+            *lock(&EASY_PICK_SENT)=Some(tick);
+            if host.select_hotbar_slot(slot).is_err(){*lock(&EASY_HOLD)=Some(false);}
+            false
+        }
+        PickPlan::Swap(from,to)=>{
+            // Native inventory SWAP uses the actual player menu and server
+            // clicks; never create stacks or alter item components locally.
+            *lock(&EASY_PICK_SENT)=Some(tick);
+            if !host.swap_inventory_slots(from,to){*lock(&EASY_HOLD)=Some(false);return false}
+            let received=host.local_inventory().and_then(|v|v.get(usize::from(to)).cloned().flatten())
+                .is_some_and(|st|st.count()>0&&st.item()==required);
+            if !received||host.select_hotbar_slot(to).is_err(){*lock(&EASY_HOLD)=Some(false);}
+            // The actual selected-item packet is sent by the native client;
+            // allow it to flush before sending our normal use interaction.
+            false
+        }
+    }
+}
+fn strict_view(host:&dyn ClientHost)->Option<([f64;3],f32,f32)>{
+    let local=host.local_player()?;
+    let eye=local.entity().eye_position(host)?;
+    let [yaw,pitch]=host.local_rotation()?;
+    if !eye.iter().all(|v|v.is_finite())||!yaw.is_finite()||!pitch.is_finite(){return None}
+    Some((eye,yaw,pitch))
+}
+fn easy_visible(host:&dyn ClientHost,target:PlaceTarget,eye:[f64;3])->bool{
+    let Some(level)=host.local_player().and_then(|p|p.entity().level(host))else{return false};
+    let pos=target.world;
+    if !level.is_loaded(host,pos){return false}
+    let Some(state)=level.block_state(host,pos)else{return false};
+    if host.block_states().replaceable(state)!=Some(true){return false}
+    let center=pos.map(|v|f64::from(v)+0.5);
+    level.clip(host,eye,center,ClipBlock::Collider,ClipFluid::None)
+        .is_some_and(|hit|hit.miss||hit.block==pos)
+}
+
+#[cfg(test)]
+#[test]fn easy_place_prefers_matching_hotbar_and_native_swap_into_free_slot(){
+    let mut slots=[None::<u8>;36];
+    slots[11]=Some(3);slots[4]=Some(8);
+    assert_eq!(plan_pick(&slots,4,3),PickPlan::Swap(11,0));
+    slots[4]=None;assert_eq!(plan_pick(&slots,4,3),PickPlan::Swap(11,4));
+    slots[6]=Some(3);assert_eq!(plan_pick(&slots,4,3),PickPlan::Select(6));
+    assert_eq!(plan_pick(&slots,6,3),PickPlan::Ready);
+    assert_eq!(plan_pick(&slots,6,9),PickPlan::Missing);
+    assert_eq!(plan_pick(&slots,9,3),PickPlan::Missing);
+}
+
 /// 生存模式方块交互触距（从玩家眼睛到方块中心，原版 4.5 格，留 0.05 浮点余量）
 const AUTO_REACH: f64 = 4.55;
 
@@ -574,6 +652,7 @@ enum Btn {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MainBtn {
     PlaceList,
+    PlacementConfig,
     Loaded,
     Load,
     RegionEditor,
@@ -596,6 +675,7 @@ enum MainBtn {
 enum Target {
     Button(Btn),
     Main(MainBtn),
+    MainPage(u8),
     /// 文件列表第几个文件（整表下标）
     Row(usize),
     Page(i32),
@@ -613,6 +693,7 @@ enum Target {
     AutoStop,
     AutoSlow,
     AutoPlaceToggle,
+    AutoUseMode,
     QuickBuild,
     ChestBuild,
     MatIgnore(usize),
@@ -747,6 +828,7 @@ fn set_status(text: impl Into<String>, bad: bool) {
 
 /// 清掉客户端当前投影的本地虚影/落点/材料与进度缓存（卸载或完工自动卸载共用）
 fn clear_local_blueprint() {
+    clear_easy_hold();
     *lock(&MODEL) = None;
     MODEL_GEN.fetch_add(1, Ordering::Relaxed);
     *lock(&ORIGIN) = None;
@@ -1741,12 +1823,17 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
     // 服务器和个人存档功能一致：都允许自动放置/自动升层
     // 灵魂出窍调整位置期间不自动放方块，避免微调时误放
     if lock(&SPIRIT).is_some() {
-        return;
+        clear_easy_hold();return;
     }
     let ui = lock(&UI).clone().unwrap_or_default();
-    if ui.screen != Screen::Closed || !ui.preview || !ui.auto_place {
-        return;
+    if ui.screen != Screen::Closed || !ui.preview || !ui.auto_place || !host.playing() {
+        clear_easy_hold();return;
     }
+    if ui.auto_use_hold {
+        if !host.mapping("key.use").ok().flatten().is_some_and(|m|m.down){clear_easy_hold();return}
+        if *lock(&EASY_HOLD)==Some(false){return}
+    }else{clear_easy_hold();}
+
     // 分层搭建 + 自动升层：当前层的方块全部和世界一致后，自动翻到下一层继续自动放置
     if !ui.whole && ui.auto_layer {
         let tick_l = TICK_NO.load(Ordering::Relaxed);
@@ -1780,24 +1867,36 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
         *c
     };
     let Some(model) = lock(&MODEL).clone() else {
-        return;
+        if ui.auto_use_hold{*lock(&EASY_HOLD)=Some(false);}return;
     };
     let Some(origin) = current_origin(host, &model) else {
-        return;
+        if ui.auto_use_hold{*lock(&EASY_HOLD)=Some(false);}return;
     };
-    // 当前手持的方块决定这一轮要补哪一类虚影
-    let Some(held) = held_item_key(host) else {
-        return;
+    // Original Easy Place chooses the first visible schematic cell first,
+    // then obtains precisely its material. Legacy gaze retains the existing
+    // held-material filter.
+    let matches=if ui.auto_use_hold{vec![true;model.palette.len()]}else{
+        let Some(held)=held_item_key(host)else{return};
+        let matches=palette_matches_held(host,&model,held);
+        if !matches.iter().any(|m|*m){return}
+        matches
     };
-    let matches = palette_matches_held(host, &model, held);
-    if !matches.iter().any(|m| *m) {
-        return;
-    }
-    let Some((eye, yaw_deg, pitch_deg)) = *lock(&LAST_VIEW) else {
-        return;
+    let view=if ui.auto_use_hold{strict_view(host)}else{*lock(&LAST_VIEW)};
+    let Some((eye,yaw_deg,pitch_deg))=view else{
+        if ui.auto_use_hold{*lock(&EASY_HOLD)=Some(false);}return;
     };
     // 触距一律从玩家真实眼睛算（不是相机位置），这样第三人称也能正确放置
     let reach_eye = player_reach_eye(host, eye);
+    // 优先按玩家真实视线直接命中准星虚影；没命中再找准星旁边很窄范围里的对应虚影
+    let aimed = raycast_ghost_for_auto(
+        host, &model, origin, eye, yaw_deg, pitch_deg, &matches, ui.whole, ui.layer, AUTO_REACH,
+    );
+    let aimed=if ui.auto_use_hold{aimed.filter(|t|easy_visible(host,*t,reach_eye))}else{aimed};
+    if ui.auto_use_hold{
+        let mut arm=lock(&EASY_HOLD);
+        if arm.is_none(){*arm=Some(aimed.is_some());}
+        if *arm!=Some(true){return}
+    }
     // 上一次发出的放置还没被世界确认时先不再发下一格：客户端/服务器卡顿时不会在队列里
     // 积压一堆请求，等服务器恢复后一次性全放出来
     let tick_wait = TICK_NO.load(Ordering::Relaxed);
@@ -1808,16 +1907,18 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
             return;
         }
     }
-    // 优先按玩家真实视线直接命中准星虚影；没命中再找准星旁边很窄范围里的对应虚影
-    let aimed = raycast_ghost_for_auto(
-        host, &model, origin, eye, yaw_deg, pitch_deg, &matches, ui.whole, ui.layer, AUTO_REACH,
-    );
+    if ui.auto_use_hold {
+        if credit_now==0{return}
+        let Some(target)=aimed else{return};
+        let Some(required)=palette_item_list(host,&model).get(target.block as usize).copied().flatten()else{return};
+        if !easy_pick_ready(host,required,tick_wait){return}
+    }
     if !server_here() {
         // 原版服务器：不需要服务端装模组，客户端直接发包放眼前够得着的对应虚影
         if credit_now == 0 {
             return;
         }
-        let target = aimed.or_else(|| find_ghost_near_ray(host, &model, origin, eye, yaw_deg, pitch_deg, &matches, ui.whole, ui.layer, AUTO_REACH, 1.5));
+        let target = if ui.auto_use_hold{aimed}else{aimed.or_else(|| find_ghost_near_ray(host, &model, origin, eye, yaw_deg, pitch_deg, &matches, ui.whole, ui.layer, AUTO_REACH, 1.5))};
         if let Some(target) = target {
             let tick_now = TICK_NO.load(Ordering::Relaxed);
             if vanilla_try_place(host, &model, target, reach_eye, tick_now) {
@@ -1827,7 +1928,7 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
         }
         return;
     }
-    let target = aimed.or_else(|| find_ghost_near_ray(host, &model, origin, eye, yaw_deg, pitch_deg, &matches, ui.whole, ui.layer, AUTO_REACH, 1.5));
+    let target = if ui.auto_use_hold{aimed}else{aimed.or_else(|| find_ghost_near_ray(host, &model, origin, eye, yaw_deg, pitch_deg, &matches, ui.whole, ui.layer, AUTO_REACH, 1.5))};
     let Some(target) = target else {
         return;
     };
@@ -1895,6 +1996,7 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
         cells.retain(|(p, _)| !pending.iter().any(|(_, world, _, _)| world == p));
     }
     drop(pending);
+    if ui.auto_use_hold{cells.retain(|(p,_)|*p==pos);}
     cells.sort_by_key(|(_, dist)| *dist);
     cells.dedup_by_key(|(p, _)| *p);
     cells.truncate(credit_now.min(MAX_BATCH as u32) as usize);
@@ -2425,13 +2527,34 @@ pub fn camera_type_cycle(_host: &mut dyn ClientHost, event: &mut CameraTypeCycle
 }
 
 /// 灵魂出窍期间屏蔽挖/放方块等交互，避免手滑动到世界。
-pub fn interaction_triggered(event: &mut InteractionKeyMappingTriggeredEvent) -> Flow {
+pub fn interaction_triggered(host:&mut dyn ClientHost,event: &mut InteractionKeyMappingTriggeredEvent) -> Flow {
     if lock(&SPIRIT).is_some() {
         event.swing_hand = false;
-        Flow::Cancel
-    } else {
-        Flow::Continue
+        return Flow::Cancel;
     }
+    // Intercept only a genuine use press aimed at a visible schematic cell.
+    // When the initial press is elsewhere, let the normal vanilla use
+    // proceed; do not arm just by moving the view during that hold.
+    if event.key!=InteractionKey::Use{return Flow::Continue}
+    let ui=lock(&UI).clone().unwrap_or_default();
+    if !ui.auto_place||!ui.auto_use_hold||ui.screen!=Screen::Closed||!ui.preview||!host.playing(){return Flow::Continue}
+    if event.attempt==InteractionAttempt::Press {
+        let target=(||{
+            let model=lock(&MODEL).clone()?;
+            let origin=current_origin(host,&model)?;
+            let (eye,yaw,pitch)=strict_view(host)?;
+            let matches=vec![true;model.palette.len()];
+            raycast_ghost_for_auto(host,&model,origin,eye,yaw,pitch,&matches,ui.whole,ui.layer,AUTO_REACH)
+                .filter(|t|easy_visible(host,*t,eye))
+        })();
+        *lock(&EASY_HOLD)=Some(target.is_some());
+        *lock(&EASY_PICK_SENT)=None;
+    }
+    if *lock(&EASY_HOLD)==Some(true){
+        event.swing_hand=false;
+        return Flow::Cancel;
+    }
+    Flow::Continue
 }
 
 // ── 世界内预览 ────────────────────────────────────────────────────────
@@ -3604,102 +3727,108 @@ fn draw_spirit_overlay(
 }
 
 fn screen_title(draw: &mut dyn DrawContext, width: f32, title: &str, back_label: &str, hits: &mut Vec<(Target, [f32; 4])>) {
-    draw.text(title, [14.0, 12.0], 0xFFFFFFFF, true);
-    // 所有菜单操作统一放左侧，避开右上角小地图/原生 HUD 触摸区，防止点不到返回/退出
-    let title_w = draw.text_width(title);
-    let bx = (22.0 + title_w).min((width * 0.56 - 98.0).max(14.0)).max(14.0);
-    let rect = [bx, 8.0, 98.0, 22.0];
-    let _ = draw.widget_button(rect, &Text::literal(back_label), true, hover(rect));
-    hits.push((Target::Back, rect));
+    // Keep the entire navigation inside the established left touch-safe zone.
+    let safe=(width*0.56).max(20.);
+    let bw=(safe*0.40).clamp(38.,98.).min((safe-10.).max(1.));
+    let bx=(safe-bw-4.).max(4.);
+    let title=cut(draw,title,(bx-10.).max(1.));
+    let back=cut(draw,back_label,(bw-8.).max(1.));
+    draw.text(&title,[6.,12.],0xFFFFFFFF,true);
+    let rect=[bx,8.,bw,22.];
+    let _=draw.widget_button(rect,&Text::literal(back),true,hover(rect));
+    hits.push((Target::Back,rect));
 }
 
-/// 主菜单：仿原版 Litematica 的双列大按钮排版
-fn draw_main(host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits: &mut Vec<(Target, [f32; 4])>) {
-    let _ = host;
-    let margin_x = (width * 0.05).max(16.0);
-    let top = (height * 0.17).max(58.0);
-    let btn_w = (width * 0.34).clamp(170.0, 300.0);
-    let btn_h = (height * 0.062).clamp(24.0, 34.0);
-    let gap = 5.0;
-    let col2 = margin_x + btn_w + (width * 0.055).max(22.0);
-
-    draw.text(&format!("投影搭建器 v{} 主菜单", env!("CARGO_PKG_VERSION")), [margin_x, 12.0], 0xFFFFFFFF, true);
-
-    // 所有可点击功能统一放在左侧一列，右侧只保留不可点击的蓝图摘要，彻底避开右上角小地图触摸区
-    let mut y = top;
-    let mut push = |draw: &mut dyn DrawContext, rect: [f32; 4], label: &str, target: Target, hits: &mut Vec<(Target, [f32; 4])>| {
-        let _ = draw.widget_button(rect, &Text::literal(label), true, hover(rect));
-        hits.push((target, rect));
+/// Restore the original menu-style navigation without placing any touch
+/// target under the game minimap in the top-right area. Keep existing
+/// NCLR-specific construction options on an explicit second page.
+fn main_grid(width:f32,height:f32,count:usize)->(Vec<[f32;4]>,[[f32;4];3],f32){
+    let panel=(width*0.56).min(430.).max(1.);
+    let margin=(panel*0.035).clamp(4.,12.);
+    let gap=4.;
+    let nav_y=(height-26.).max(1.);
+    let top=36.;
+    let rows=count.div_ceil(2).max(1);
+    let h=((nav_y-top-4.-gap*(rows-1)as f32)/rows as f32).clamp(1.,30.);
+    let w=((panel-2.*margin-gap)/2.).max(1.);
+    let mut rects=Vec::with_capacity(count);
+    for i in 0..count{rects.push([margin+(i%2)as f32*(w+gap),top+(i/2)as f32*(h+gap),w,h]);}
+    let nav_w=((panel-2.*margin-2.*gap)/3.).max(1.);
+    let nav=std::array::from_fn(|i|[margin+i as f32*(nav_w+gap),nav_y,nav_w,22.]);
+    (rects,nav,panel)
+}
+fn draw_main(_host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits: &mut Vec<(Target, [f32; 4])>) {
+    let main=[
+        (Target::Main(MainBtn::Load),"加载原理图"),
+        (Target::Main(MainBtn::Loaded),"已加载蓝图"),
+        (Target::Main(MainBtn::PlacementConfig),"原理图放置"),
+        (Target::Main(MainBtn::Materials),"材料清单"),
+        (Target::Main(MainBtn::RegionEditor),"区域选择编辑"),
+        (Target::Main(MainBtn::SelectionBrowser),"区域选择列表"),
+        (Target::Main(MainBtn::Config),"配置菜单"),
+        (Target::Main(MainBtn::Manager),"蓝图管理"),
+        (Target::Main(MainBtn::Tasks),"任务管理"),
+        (Target::Main(MainBtn::Layer),"渲染层"),
+    ];
+    let extended=[
+        (Target::Main(MainBtn::PlaceList),"灵魂出窍调位置"),
+        (Target::Main(MainBtn::SaveWorld),"保存当前建筑"),
+        (Target::Main(MainBtn::UnloadBlueprint),"卸载蓝图"),
+        (Target::Main(MainBtn::Auto),"自动放置"),
+        (Target::Main(MainBtn::QuickBuild),"一键搭建"),
+        (Target::ChestBuild,"扫描箱子搭建"),
+        (Target::Main(MainBtn::SelectionMode),"区域选择模式"),
+    ];
+    let page=ui.main_page.min(1);
+    let buttons:&[(Target,&str)]=if page==0{&main}else{&extended};
+    let (rects,nav,panel)=main_grid(width,height,buttons.len());
+    let title=format!("投影搭建器 v{}",env!("CARGO_PKG_VERSION"));
+    let title=cut(draw,&title,panel-10.);draw.text(&title,[8.,6.],0xFFFFFFFF,true);
+    let desc=match lock(&MODEL).as_ref(){
+        Some(m)=>format!("{} · {}×{}×{} · {} 格",m.name,m.size[0],m.size[1],m.size[2],m.total),
+        None=>"未加载蓝图".into(),
     };
+    let desc=cut(draw,&desc,panel-12.);draw.text(&desc,[8.,21.],0xFFA8A8A8,true);
+    for ((target,label),rect) in buttons.iter().zip(rects){
+        let fitted=cut(draw,label,(rect[2]-8.).max(1.));
+        let _=draw.widget_button(rect,&Text::literal(fitted),true,hover(rect));
+        hits.push((*target,rect));
+    }
+    for (i,(label,target,selected)) in [
+        ("原版菜单",Target::MainPage(0),page==0),
+        ("搭建功能",Target::MainPage(1),page==1),
+        ("返回游戏",Target::Close,false),
+    ].into_iter().enumerate(){
+        let _=draw.widget_button(nav[i],&Text::literal(label),true,selected||hover(nav[i]));
+        hits.push((target,nav[i]));
+    }
+    // Right side remains informational only, avoiding the existing minimap
+    // touch interception problem. Compact screens keep their entire menu.
+    let right=width-panel-14.;
+    if right>=95. && height>=130.{
+        let mut lines=vec![if ui.whole{"整栋预览".to_owned()}else{format!("第 {} 层",ui.layer+1)},
+            format!("自动放置：{}",if ui.auto_place{"开"}else{"关"})];
+        if let Some(origin)=*lock(&ORIGIN){lines.push(format!("X {} Y {} Z {}",origin[0],origin[1],origin[2]));}
+        let (shown,available)=*lock(&PREVIEW_STAT);
+        if available>0{lines.push(format!("虚影 {shown}/{available}"));}
+        if let Some((t,_))=lock(&STATUS).as_ref(){lines.push(t.clone());}
+        for (i,line) in lines.iter().enumerate(){let fitted=cut(draw,line,right);draw.text(&fitted,[panel+6.,44.+i as f32*16.],0xFFA8A8A8,true);}
+    }
+}
 
-    // 左列上组：蓝图载入 / 保存 / 调整位置 / 卸载 / 材料
-    push(draw, [margin_x, y, btn_w, btn_h], "▣ 加载蓝图", Target::Main(MainBtn::Load), hits);
-    y += btn_h + gap;
-    push(draw, [margin_x, y, btn_w, btn_h], "▣ 保存当前建筑", Target::Main(MainBtn::SaveWorld), hits);
-    y += btn_h + gap;
-    push(draw, [margin_x, y, btn_w, btn_h], "✥ 调整位置（灵魂出窍）", Target::Main(MainBtn::PlaceList), hits);
-    y += btn_h + gap;
-    push(draw, [margin_x, y, btn_w, btn_h], "▣ 卸载蓝图", Target::Main(MainBtn::UnloadBlueprint), hits);
-    y += btn_h + gap;
-    push(draw, [margin_x, y, btn_w, btn_h], "▤ 材料清单（替换/忽略）", Target::Main(MainBtn::Materials), hits);
-
-    // 左列下组：搭建（服务器与个人存档页面、功能完全一致）
-    y += gap + btn_h * 0.7;
-    push(draw, [margin_x, y, btn_w, btn_h], "★ 一键搭建蓝图", Target::Main(MainBtn::QuickBuild), hits);
-    y += btn_h + gap;
-    push(draw, [margin_x, y, btn_w, btn_h], "📦 扫描箱子一键搭建（16格）", Target::ChestBuild, hits);
-    y += btn_h + gap;
-    push(draw, [margin_x, y, btn_w, btn_h], "☰ 分层搭建", Target::Main(MainBtn::Layer), hits);
-    y += btn_h + gap;
-    push(draw, [margin_x, y, btn_w, btn_h], "⚙ 自动放置", Target::Main(MainBtn::Auto), hits);
-    y += btn_h + gap;
-    push(draw, [margin_x, y, btn_w, btn_h], "退出菜单", Target::Close, hits);
-
-    // 右侧蓝图摘要（仅显示，不可点击；不再放任何按钮）
-    let mut ry = top;
-
-    // 右侧蓝图摘要
-    let mut summary_lines: Vec<String> = match lock(&MODEL).as_ref() {
-        Some(model) => vec![
-            format!("当前蓝图：{}", model.name),
-            format!("尺寸 {}×{}×{} · {} 格", model.size[0], model.size[1], model.size[2], model.total),
-            format!(
-                "{} · 第 {}/{} 层",
-                if ui.whole { "整栋预览" } else { "单层预览" },
-                ui.layer.min(model.layers.len().saturating_sub(1)) + 1,
-                model.layers.len().max(1)
-            ),
-            format!("材料 {} 种 · 落点 {}", model.materials.len(),
-                match *lock(&ORIGIN) { Some(o) => format!("X {} Y {} Z {}", o[0], o[1], o[2]), None => "默认身前".to_string() }),
-            format!("手持自动放置：{}（在「自动放置」里设置）", if ui.auto_place { "已开启" } else { "已关闭" }),
-        ],
-        None => vec!["当前没有加载蓝图".to_string(), "点左侧「加载蓝图」选择 .litematic".to_string()],
-    };
-    if ui.preview {
-        let (shown, available) = *lock(&PREVIEW_STAT);
-        if available > 0 && (shown as u64) < available {
-            summary_lines.push(format!(
-                "虚影 {} / {} 格（引擎每帧上限，随视角自动显示最近区域）",
-                shown, available
-            ));
+#[cfg(test)]
+#[test]
+fn restored_main_menu_controls_fit_touch_screens(){
+    for (w,h) in [(240.,180.),(320.,240.),(480.,270.),(1024.,768.)]{
+        let (rects,nav,panel)=main_grid(w,h,10);
+        let all:Vec<_>=rects.into_iter().chain(nav).collect();
+        for (i,a) in all.iter().enumerate(){
+            assert!(a[0]>=0.&&a[1]>=0.&&a[0]+a[2]<=panel+0.01&&a[1]+a[3]<=h+0.01);
+            for b in all.iter().skip(i+1){
+                assert!(a[0]+a[2]<=b[0]+0.01||b[0]+b[2]<=a[0]+0.01||a[1]+a[3]<=b[1]+0.01||b[1]+b[3]<=a[1]+0.01);
+            }
         }
     }
-    for line in summary_lines {
-        let fitted = cut(draw, &line, btn_w + (width * 0.08));
-        draw.text(&fitted, [col2 + 2.0, ry], 0xFFA8A8A8, true);
-        ry += 15.0;
-    }
-
-    // 底部中央黄色提示（仿 Litematica）
-    let status = lock(&STATUS).clone();
-    let (hint, color) = match &status {
-        Some((text, true)) if !text.is_empty() => (text.clone(), 0xFFFF8080),
-        Some((text, false)) if !text.is_empty() => (text.clone(), 0xFFFFFF80),
-        _ => ("创造模式点「一键搭建蓝图」生成整栋；想逐格看过程可先打开「逐格搭建」".to_string(), 0xFFFFFF80),
-    };
-    let fitted = cut(draw, &hint, width * 0.82);
-    let hint_w = draw.text_width(&fitted);
-    draw.text(&fitted, [(width - hint_w) * 0.5, height - 30.0], color, true);
 }
 
 /// 材料清单：图标 + 本地化名称 + 总计/已有/缺失 + 每行 替换 / 忽略 按钮
@@ -4189,8 +4318,8 @@ fn draw_layer(host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, hei
 
 fn draw_auto(draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits: &mut Vec<(Target, [f32; 4])>) {
     screen_title(draw, width, "自动放置", "返回主菜单", hits);
-    let x = (width * 0.08).max(14.0);
-    let col_w = width - x * 2.0;
+    let x = (width * 0.035).clamp(4.,12.);
+    let col_w = ((width*0.56).min(430.)-2.*x).max(1.);
     let mut y = 42.0;
     let model = lock(&MODEL).clone();
     let origin = *lock(&ORIGIN);
@@ -4228,48 +4357,19 @@ fn draw_auto(draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits:
         text_line(draw, &text, if bad { 0xFFFF8080 } else { 0xFF7FD4FF }, x, col_w, &mut y);
     }
     y += 6.0;
-    draw_buttons(
-        draw,
-        x,
-        y,
-        col_w,
-        &[(
-            Target::Button(Btn::Whole),
-            if ui.whole { "范围：整栋（点击切单层）".to_string() } else { "范围：单层（点击切整栋）".to_string() },
-        )],
-        hits,
-    );
-    draw_buttons(
-        draw,
-        x,
-        y,
-        col_w,
-        &[
-            (
-                Target::AutoPlaceToggle,
-                if ui.auto_place { "手持自动放置：开".to_string() } else { "手持自动放置：关".to_string() },
-            ),
-        ],
-        hits,
-    );
-    y += 32.0;
-    draw_buttons(
-        draw,
-        x,
-        y,
-        col_w,
-        &[(Target::AutoStart, "开启并回到游戏（按住右键放）".to_string())],
-        hits,
-    );
-    y += 38.0;
-    text_line(
-        draw,
-        "自动放置 = 拿上虚影对应的方块，不用按右键也会自动补上准星指向或附近（生存触距内，从玩家眼睛算 4.5 格）的对应虚影（速度与原版放置一致，约 5 格/秒，服务器原版也能用），带方块放置音效。",
-        0xFFA8A8A8,
-        x,
-        col_w,
-        &mut y,
-    );
+    draw_buttons(draw,x,y,col_w,&[
+        (Target::Button(Btn::Whole),if ui.whole{"整栋".into()}else{"单层".into()}),
+        (Target::AutoPlaceToggle,if ui.auto_place{"自动放置：开".into()}else{"自动放置：关".into()}),
+    ],hits);
+    y += 32.;
+    draw_buttons(draw,x,y,col_w,&[
+        (Target::AutoUseMode,if ui.auto_use_hold{"按键模式".into()}else{"注视模式".into()}),
+        (Target::AutoStart,"开启并返回".into()),
+    ],hits);
+    y += 32.;
+    if y+13. < height{
+        text_line(draw,if ui.auto_use_hold{"简易放置：按住实际使用键瞄准虚影，从真实背包选择对应方块。"}else{"扩展模式：手持方块注视或靠近准星虚影即可放置。"},0xFFA8A8A8,x,col_w,&mut y);
+    }
     text_line(
         draw,
         "位置微调已移到主菜单的「调整位置 / 原理图放置列表」；这里只控制范围与自动放置开关。",
@@ -5273,12 +5373,18 @@ fn act(host: &mut dyn ClientHost, target: Target) {
                 );
             }
         }
+        Target::AutoUseMode => {
+            if let Some(ui)=lock(&UI).as_mut(){
+                ui.auto_use_hold=!ui.auto_use_hold;
+                set_status(if ui.auto_use_hold{"原版简易放置：按住使用键"}else{"扩展注视放置"},false);
+            }
+        }
         Target::AutoPlaceToggle => {
             if let Some(ui) = lock(&UI).as_mut() {
                 ui.auto_place = !ui.auto_place;
                 let on = ui.auto_place;
                 set_status(
-                    if on { "已开启手持自动放置：手持对应方块看虚影就会逐格放上去" } else { "已关闭手持自动放置" },
+                    if on { "已开启自动放置，使用当前所选触发方式" } else { "已关闭手持自动放置" },
                     false,
                 );
             }
@@ -5290,9 +5396,10 @@ fn act(host: &mut dyn ClientHost, target: Target) {
             }
             if let Some(ui) = lock(&UI).as_mut() {
                 ui.auto_place = true;
+                if ui.auto_use_hold{*lock(&EASY_HOLD)=Some(false);}
                 ui.screen = Screen::Closed;
             }
-            set_status("已开启手持自动放置：回到游戏，手持虚影对应方块并按住右键", false);
+            set_status("已开启自动放置：回到游戏，按所选触发方式放置", false);
         }
         Target::AutoStop => {
             let req = crate::bridge::Request { action: 2, ..Default::default() };
@@ -5473,7 +5580,15 @@ fn act(host: &mut dyn ClientHost, target: Target) {
             }
             start_client_save(host, ui.save_min, ui.save_max);
         }
+        Target::MainPage(page) => {
+            if let Some(ui)=lock(&UI).as_mut(){ui.main_page=page.min(1);}
+        }
         Target::Main(button) => match button {
+            MainBtn::PlacementConfig => {
+                if lock(&MODEL).is_none(){set_status("先加载蓝图，再配置放置",true);}
+                else{set_screen(Screen::Placement);}
+            }
+
             MainBtn::PlaceList => {
                 if lock(&MODEL).is_none() {
                     set_status("先加载蓝图，再调整位置", true);
