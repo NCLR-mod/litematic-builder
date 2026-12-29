@@ -648,7 +648,37 @@ static AUTO_COOLDOWN: Mutex<u32> = Mutex::new(0);
 // cell, not by later sweeping a held mouse button across a blueprint.
 static EASY_HOLD: Mutex<Option<bool>> = Mutex::new(None);
 static EASY_PICK_SENT: Mutex<Option<u32>> = Mutex::new(None);
-fn clear_easy_hold(){*lock(&EASY_HOLD)=None;*lock(&EASY_PICK_SENT)=None;}
+// Native pixel taps are genuine Press events but need not leave key.use
+// held. Capture one scoped click, never an unbounded queue or a new target
+// after release. A short lifetime permits a native inventory-slot change.
+const EASY_PRESS_TTL: u32 = 8;
+#[derive(Clone,Copy)]
+struct EasyPress {
+    target: PlaceTarget, origin:[i32;3], generation:u32, slice:RenderSlice, tick:u32,
+}
+impl EasyPress {
+    fn valid_scope(self,origin:[i32;3],generation:u32,slice:RenderSlice,tick:u32)->bool {
+        self.origin==origin&&self.generation==generation&&self.slice==slice
+            &&tick.wrapping_sub(self.tick)<=EASY_PRESS_TTL
+    }
+}
+static EASY_PRESS: Mutex<Option<EasyPress>> = Mutex::new(None);
+fn clear_easy_hold(){*lock(&EASY_HOLD)=None;*lock(&EASY_PICK_SENT)=None;*lock(&EASY_PRESS)=None;}
+fn use_down(host:&dyn ClientHost)->bool {
+    host.mapping("key.use").ok().flatten().is_some_and(|m|m.down)
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum EasyGate{Reset,Wait,Active}
+fn easy_gate(held:bool,armed:Option<bool>,press:bool)->EasyGate{
+    if !held&&!press{EasyGate::Reset}
+    else if armed==Some(true){EasyGate::Active}
+    else{EasyGate::Wait}
+}
+fn fresh_easy_press(tick:u32)->Option<EasyPress>{
+    let mut p=lock(&EASY_PRESS);
+    if p.is_some_and(|p|tick.wrapping_sub(p.tick)>EASY_PRESS_TTL){*p=None;}
+    *p
+}
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum PickPlan{Ready,Select(u8),Swap(u8,u8),Missing}
@@ -693,6 +723,71 @@ fn strict_view(host:&dyn ClientHost)->Option<([f64;3],f32,f32)>{
     let [yaw,pitch]=host.local_rotation()?;
     if !eye.iter().all(|v|v.is_finite())||!yaw.is_finite()||!pitch.is_finite(){return None}
     Some((eye,yaw,pitch))
+}
+fn direction_to_hit(eye:[f64;3],point:[f64;3])->Option<(f32,f32)> {
+    let [dx,dy,dz]=std::array::from_fn(|i|point[i]-eye[i]);
+    if ![dx,dy,dz].iter().all(|v|v.is_finite())||dx*dx+dy*dy+dz*dz<1e-12{return None}
+    Some(((-dx).atan2(dz).to_degrees() as f32,(-dy).atan2(dx.hypot(dz)).to_degrees() as f32))
+}
+/// The native crosshair can temporarily point at an off-centre touch ray
+/// during a Press. An entity must keep vanilla interaction. Without a hit,
+/// a one-shot tap has no exposed ray in this SDK: do not guess its target.
+/// A held mapping may still use the ordinary centred view on a miss.
+fn native_use_view(host:&dyn ClientHost,allow_center_miss:bool)->Option<([f64;3],f32,f32)> {
+    let (eye,yaw,pitch)=strict_view(host)?;
+    match host.crosshair_target(){
+        Some(CrosshairTarget::Block{hit,..})=>{
+            let (yaw,pitch)=direction_to_hit(eye,hit.point)?;
+            Some((eye,yaw,pitch))
+        },
+        Some(_)=>None,
+        None if allow_center_miss=>Some((eye,yaw,pitch)),
+        None=>None,
+    }
+}
+
+fn press_target_available(host:&dyn ClientHost,model:&Model,press:EasyPress,eye:[f64;3])->bool {
+    let target=press.target;
+    let local=std::array::from_fn::<i32,3,_>(|i|target.world[i].saturating_sub(press.origin[i]));
+    let (Ok(x),Ok(y),Ok(z))=(u16::try_from(local[0]),u16::try_from(local[1]),u16::try_from(local[2]))else{return false};
+    if !pending_matches_projection(model,press.origin,(x,y,z),target.world,target.block)
+        || !press.slice.contains(x as usize,y as usize,z as usize){return false}
+    let d2=(0..3).map(|i|(f64::from(target.world[i])+0.5-eye[i]).powi(2)).sum::<f64>();
+    if !d2.is_finite()||d2>AUTO_REACH*AUTO_REACH{return false}
+    let Some(level)=host.local_player().and_then(|p|p.entity().level(host))else{return false};
+    if !level.is_loaded(host,target.world){return false}
+    let Some(actual)=level.block_state(host,target.world)else{return false};
+    let Some(expected)=palette_states(host,model).get(target.block as usize).copied().flatten()else{return false};
+    !state_matches(Some(actual),Some(expected))&&auto_cell_available(host,model,target.block,actual)
+        &&easy_visible(host,model,target,eye)
+}
+
+#[cfg(test)]
+#[test]
+fn easy_gate_preserves_one_released_press_and_never_rearms_invalid_hold(){
+    assert_eq!(easy_gate(false,Some(true),true),EasyGate::Active);
+    assert_eq!(easy_gate(false,Some(true),false),EasyGate::Reset);
+    assert_eq!(easy_gate(true,Some(true),false),EasyGate::Active);
+    assert_eq!(easy_gate(true,Some(false),false),EasyGate::Wait);
+    assert_eq!(easy_gate(true,None,false),EasyGate::Wait);
+    assert_eq!(easy_gate(false,Some(false),true),EasyGate::Wait);
+}
+
+#[cfg(test)]
+#[test]
+fn native_touch_hit_direction_and_bounded_single_press_scope() {
+    assert_eq!(direction_to_hit([0.,0.,0.],[0.,0.,1.]),Some((-0.,-0.)));
+    assert!((direction_to_hit([0.,0.,0.],[1.,0.,1.]).unwrap().0+45.).abs()<0.001);
+    assert!((direction_to_hit([0.,0.,0.],[0.,1.,1.]).unwrap().1+45.).abs()<0.001);
+    assert!(direction_to_hit([0.;3],[0.;3]).is_none());
+    assert!(direction_to_hit([0.;3],[f64::NAN,0.,0.]).is_none());
+    let slice=RenderSlice::new([8,8,8],1,LayerMode::Single,2,2);
+    let p=EasyPress{target:PlaceTarget{world:[1,2,3],block:0},origin:[0,0,0],generation:7,slice,tick:u32::MAX-2};
+    assert!(p.valid_scope([0,0,0],7,slice,3));
+    assert!(!p.valid_scope([0,0,0],7,slice,6)); // exceeds eight ticks, even across wrap
+    assert!(!p.valid_scope([1,0,0],7,slice,3));
+    assert!(!p.valid_scope([0,0,0],8,slice,3));
+    assert!(!p.valid_scope([0,0,0],7,RenderSlice::new([8,8,8],1,LayerMode::Single,3,3),3));
 }
 fn easy_visible(host:&dyn ClientHost,model:&Model,target:PlaceTarget,eye:[f64;3])->bool{
     let Some(level)=host.local_player().and_then(|p|p.entity().level(host))else{return false};
@@ -2333,9 +2428,27 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
     if ui.screen != Screen::Closed || !ui.preview || !ui.show_blocks || !ui.auto_place || !host.playing() {
         clear_easy_hold();return;
     }
+    let tick_now=TICK_NO.load(Ordering::Relaxed);
+    let held=use_down(host);
+    let mut press=if ui.auto_use_hold{fresh_easy_press(tick_now)}else{None};
+    // Vanilla's four-tick cooldown runs even after the click is released.
+    let credit_now={
+        let mut cooldown=lock(&AUTO_COOLDOWN);
+        *cooldown=cooldown.saturating_sub(1);
+        let mut credit=lock(&AUTO_CREDIT);
+        if *cooldown==0&&*credit==0{*credit=1;}
+        *credit
+    };
     if ui.auto_use_hold {
-        if !host.mapping("key.use").ok().flatten().is_some_and(|m|m.down){clear_easy_hold();return}
-        if *lock(&EASY_HOLD)==Some(false){return}
+        // A single accepted Press survives release once; after its intent
+        // is consumed the unheld mapping resets immediately. Polling alone
+        // cannot arm a hold that began away from a ghost.
+        let armed=*lock(&EASY_HOLD);
+        match easy_gate(held,armed,press.is_some()){
+            EasyGate::Reset=>{clear_easy_hold();return},
+            EasyGate::Wait=>{*lock(&EASY_PRESS)=None;return},
+            EasyGate::Active=>{},
+        }
     }else{clear_easy_hold();}
 
     // 分层搭建 + 自动升层：当前层的方块全部和世界一致后，自动翻到下一层继续自动放置
@@ -2360,19 +2473,6 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
         }
     }
     let ui = lock(&UI).clone().unwrap_or_default();
-    // 打开「自动放置」后不需要按右键：手里拿着虚影对应的方块就会自动补上
-    // 速度仍按原版放置间隔：放置 1 格后冷却 4 tick（约 5 格/秒）
-    let credit_now = {
-        let mut cooldown = lock(&AUTO_COOLDOWN);
-        if *cooldown > 0 {
-            *cooldown -= 1;
-        }
-        let mut c = lock(&AUTO_CREDIT);
-        if *cooldown == 0 && *c == 0 {
-            *c = 1;
-        }
-        *c
-    };
     if !ui.auto_use_hold {
         if credit_now == 0 { return; }
         let tick = TICK_NO.load(Ordering::Relaxed);
@@ -2386,31 +2486,34 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
     let Some(origin) = current_origin(host, &model) else {
         if ui.auto_use_hold{*lock(&EASY_HOLD)=Some(false);}return;
     };
-    // Original Easy Place chooses the first visible schematic cell first,
-    // then obtains precisely its material. Legacy gaze retains the existing
-    // held-material filter.
+    let slice=ui.slice(&model);
+    if let Some(p)=press {
+        if !p.valid_scope(origin,MODEL_GEN.load(Ordering::Relaxed),slice,tick_now){
+            *lock(&EASY_PRESS)=None;press=None;
+            if !held{clear_easy_hold();return}
+        }
+    }
+    // Original Easy Place obtains the actual material of the visible ghost;
+    // the legacy gaze mode still requires a matching item in the main hand.
     let matches=if ui.auto_use_hold{vec![true;model.palette.len()]}else{
         let Some(held)=held_item_key(host)else{return};
         let matches=palette_matches_held(host,&model,held);
         if !matches.iter().any(|m|*m){return}
         matches
     };
-    let view=if ui.auto_use_hold{strict_view(host)}else{*lock(&LAST_VIEW)};
-    let Some((eye,yaw_deg,pitch_deg))=view else{
-        if ui.auto_use_hold{*lock(&EASY_HOLD)=Some(false);}return;
+    let view=if ui.auto_use_hold {
+        if press.is_some(){strict_view(host)}else{native_use_view(host,true)}
+    }else{*lock(&LAST_VIEW)};
+    let Some((eye,yaw_deg,pitch_deg))=view else{return};
+    let reach_eye=player_reach_eye(host,eye);
+    let aimed=if let Some(p)=press {
+        if press_target_available(host,&model,p,reach_eye){Some(p.target)}else{
+            *lock(&EASY_PRESS)=None;return
+        }
+    }else{
+        let target=raycast_ghost_for_auto(host,&model,origin,eye,yaw_deg,pitch_deg,&matches,slice,AUTO_REACH);
+        if ui.auto_use_hold{target.filter(|t|easy_visible(host,&model,*t,reach_eye))}else{target}
     };
-    // 触距一律从玩家真实眼睛算（不是相机位置），这样第三人称也能正确放置
-    let reach_eye = player_reach_eye(host, eye);
-    // 优先按玩家真实视线直接命中准星虚影；没命中再找准星旁边很窄范围里的对应虚影
-    let aimed = raycast_ghost_for_auto(
-        host, &model, origin, eye, yaw_deg, pitch_deg, &matches, ui.slice(&model), AUTO_REACH,
-    );
-    let aimed=if ui.auto_use_hold{aimed.filter(|t|easy_visible(host,&model,*t,reach_eye))}else{aimed};
-    if ui.auto_use_hold{
-        let mut arm=lock(&EASY_HOLD);
-        if arm.is_none(){*arm=Some(aimed.is_some());}
-        if *arm!=Some(true){return}
-    }
     // 上一次发出的放置还没被世界确认时先不再发下一格：客户端/服务器卡顿时不会在队列里
     // 积压一堆请求，等服务器恢复后一次性全放出来
     let tick_wait = TICK_NO.load(Ordering::Relaxed);
@@ -2436,6 +2539,7 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
         if let Some(target) = target {
             let tick_now = TICK_NO.load(Ordering::Relaxed);
             if vanilla_try_place(host, &model, target, reach_eye, tick_now) {
+                *lock(&EASY_PRESS)=None;
                 *lock(&AUTO_CREDIT) = 0;
                 *lock(&AUTO_COOLDOWN) = 4;
             }
@@ -2468,6 +2572,7 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
         ..Default::default()
     };
     if crate::bridge::send(host, &req) {
+        *lock(&EASY_PRESS)=None;
         *lock(&AUTO_CREDIT) = 0;
         *lock(&AUTO_COOLDOWN) = 4;
         let mut pending = lock(&AUTO_PENDING);
@@ -3077,22 +3182,29 @@ pub fn interaction_triggered(host:&mut dyn ClientHost,event: &mut InteractionKey
     let ui=lock(&UI).clone().unwrap_or_default();
     if ui.screen!=Screen::Closed||!ui.preview||!host.playing(){return Flow::Continue}
     if ui.auto_place&&ui.auto_use_hold&&ui.show_blocks {
-    if event.attempt==InteractionAttempt::Press && event.hand==Hand::Main {
-        let target=(||{
-            let model=lock(&MODEL).clone()?;
-            let origin=current_origin(host,&model)?;
-            let (eye,yaw,pitch)=strict_view(host)?;
-            let matches=vec![true;model.palette.len()];
-            raycast_ghost_for_auto(host,&model,origin,eye,yaw,pitch,&matches,ui.slice(&model),AUTO_REACH)
-                .filter(|t|easy_visible(host,&model,*t,eye))
-        })();
-        *lock(&EASY_HOLD)=Some(target.is_some());
-        *lock(&EASY_PICK_SENT)=None;
-    }
-    if *lock(&EASY_HOLD)==Some(true){
-        event.swing_hand=false;
-        return Flow::Cancel;
-    }
+        let held=use_down(host);
+        let press=event.attempt==InteractionAttempt::Press;
+        // Pixel world holds may start with Held rather than a queued Press.
+        let beginning=press||(event.attempt==InteractionAttempt::Held&&held&&lock(&EASY_HOLD).is_none());
+        if beginning && event.hand==Hand::Main {
+            let captured=(||{
+                let model=lock(&MODEL).clone()?;
+                let origin=current_origin(host,&model)?;
+                let (eye,yaw,pitch)=native_use_view(host,held)?;
+                let slice=ui.slice(&model);
+                let matches=vec![true;model.palette.len()];
+                let target=raycast_ghost_for_auto(host,&model,origin,eye,yaw,pitch,&matches,slice,AUTO_REACH)
+                    .filter(|t|easy_visible(host,&model,*t,eye))?;
+                Some(EasyPress{target,origin,generation:MODEL_GEN.load(Ordering::Relaxed),slice,tick:TICK_NO.load(Ordering::Relaxed)})
+            })();
+            *lock(&EASY_HOLD)=Some(captured.is_some());
+            *lock(&EASY_PICK_SENT)=None;
+            *lock(&EASY_PRESS)=if press{captured}else{None};
+        }
+        if *lock(&EASY_HOLD)==Some(true){
+            event.swing_hand=false;
+            return Flow::Cancel;
+        }
     }
     if ui.placement_restriction {
         if let Some(reason)=manual_restriction(host,&ui,event.hand){
