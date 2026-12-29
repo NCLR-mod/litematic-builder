@@ -19,3 +19,8 @@
 本地 Windows 验证：首次 WASM 冷构建265.18秒；本次代码暖构建40.28秒，最终描述重打包8.55秒，最终 HMOD check、三套官方标准库、package link/API/init/registration 通过。3项原生测试通过（含移动端布局无重叠、新原生取材策略、原有投影写入回读），暖测试2.58秒。原5116个assets、5114 JSON及icon逐字节不变，9 Rust / 5131 ZIP条目，CRC/ID/manifest/WASM SHA512/Cargo.lock与源一致。最终 HMOD SHA256 1aa01088c678612058ea1c2167d64c0559d00dd85ec6fe555b7936a38d9b9664，内部 ID litematic_builder 不改。
 
 本机 NCLR V2.2.1 / Rust 1.99.1，源依赖路径改为可由现有通用 CI 重写的相对 SDK 路径（不再依赖豆包旧绝对路径），正式构建使用独立stage与缓存。现有CI保留。
+
+### 0.27.57 — render-layer ranges
+Reference: original Litematica author’s Render Layers explanation at https://github.com/maruohon/litematica/discussions/520. All, single, above, below and inclusive range now use X/Y/Z of the transformed schematic. Local offsets are shown one-based and world coordinates follow the current placement. Textured run selection clips the actual run before distance sorting and budget counting; fallback boxes and verifier overlays clip consistently, and ghost hover, both Easy Place ray paths and native use-press arming use the same bounds. Auto-advance only applies to vertical single layers. Full-building actions (creative and chest build) refuse partial display modes instead of building outside the selected scope. Existing server preview persistence only supports all or single Y; other modes are local to the current schematic session and do not silently encode a false partial server state. No new keybind, server protocol or ID. Actual mobile UI and gameplay await testing.
+
+Validation: seven native tests, official package check and all three runtime std-library links, package API initialization and registration passed. ZIP CRC 5131 entries, 5116 resources, 5114 JSON and 9 Rust files; packaged resources and Rust bytes match source/stage.

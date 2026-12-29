@@ -131,12 +131,51 @@ struct Parsing {
     progress: String,
 }
 
+// One normalized inclusive local-coordinate range is shared by all ghost
+// render and targeting paths. X/Z operate on the transformed model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LayerMode { All, Single, Above, Below, Range }
+impl LayerMode {
+    fn next(self) -> Self { match self { Self::All=>Self::Single, Self::Single=>Self::Above, Self::Above=>Self::Below, Self::Below=>Self::Range, Self::Range=>Self::All } }
+    fn name(self) -> &'static str { match self { Self::All=>"整栋", Self::Single=>"单层", Self::Above=>"此层及以上", Self::Below=>"此层及以下", Self::Range=>"层范围" } }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RenderSlice { axis: usize, min: usize, max: usize }
+impl RenderSlice {
+    fn new(size: [i32;3], axis: usize, mode: LayerMode, first: usize, last: usize) -> Self {
+        let top=size[axis].saturating_sub(1).max(0) as usize;
+        let a=first.min(top); let b=last.min(top);
+        let (min,max)=match mode { LayerMode::All=>(0,top),LayerMode::Single=>(a,a),LayerMode::Above=>(a,top),LayerMode::Below=>(0,a),LayerMode::Range=>(a.min(b),a.max(b)) };
+        Self{axis,min,max}
+    }
+    fn contains(self,x:usize,y:usize,z:usize)->bool { let v=[x,y,z][self.axis]; (self.min..=self.max).contains(&v) }
+    fn allowed_run(self,x:u16,y:usize,z:u16,len:u16)->Option<(i32,i32)> {
+        if len==0{return None}
+        if self.axis==0 {
+            let start=self.min.max(x as usize); let end=(self.max+1).min(x as usize+len as usize);
+            (start<end).then(||((start-x as usize) as i32,(end-x as usize) as i32))
+        } else {
+            self.contains(x as usize,y,z as usize).then_some((0,len as i32))
+        }
+    }
+    fn clip_box(self,b:&GhostBox)->Option<GhostBox> {
+        let mut b=GhostBox{x:b.x,z:b.z,len:b.len,y0:b.y0,y1:b.y1,block:b.block};
+        match self.axis {
+            0=>{let lo=(b.x as usize).max(self.min);let hi=(b.x as usize+b.len as usize).min(self.max+1);if lo>=hi{return None} b.x=lo as u16;b.len=(hi-lo) as u16;},
+            1=>{let lo=(b.y0 as usize).max(self.min);let hi=(b.y1 as usize).min(self.max+1);if lo>=hi{return None} b.y0=lo as u16;b.y1=hi as u16;},
+            _=>{if !(self.min..=self.max).contains(&(b.z as usize)){return None}}
+        }
+        Some(b)
+    }
+}
 #[derive(Clone)]
 struct Ui {
     page: usize,
     pick: usize,
     layer: usize,
-    whole: bool,
+    layer_mode: LayerMode,
+    layer_axis: usize,
+    layer_end: usize,
     preview: bool,
     /// 0=关（只显示左上角按钮），其余是当前全屏页面
     screen: Screen,
@@ -197,13 +236,25 @@ enum Screen {
     Replace,
 }
 
+impl Ui {
+    fn slice(&self,model:&Model)->RenderSlice { RenderSlice::new(model.size,self.layer_axis,self.layer_mode,self.layer,self.layer_end) }
+    fn single_y(&self)->bool { self.layer_mode==LayerMode::Single&&self.layer_axis==1 }
+    fn mode_name(&self)->&'static str { self.layer_mode.name() }
+    fn range_name(&self,model:&Model)->String {
+        if self.layer_mode==LayerMode::All{return "整栋".into()}
+        let s=self.slice(model); let axis=["X","Y","Z"][s.axis];
+        format!("{} {} {}–{}",self.mode_name(),axis,s.min+1,s.max+1)
+    }
+}
 impl Default for Ui {
     fn default() -> Self {
         Ui {
             page: 0,
             pick: 0,
             layer: 0,
-            whole: true,
+            layer_mode: LayerMode::All,
+            layer_axis: 1,
+            layer_end: 0,
             preview: true,
             screen: Screen::Closed,
             selection_advanced: false,
@@ -245,7 +296,7 @@ static MODEL_GEN: AtomicU32 = AtomicU32::new(0);
 struct PreviewSelect {
     model_gen: u32,
     origin: [i32; 3],
-    layer: Option<usize>,
+    layer: RenderSlice,
     cam_cell: [i32; 3],
     groups: Vec<(u16, Vec<(u16, u16, u16)>)>,
     shown: usize,
@@ -648,6 +699,8 @@ const MISS: u32 = 0xFFFF8080;
 enum Btn {
     Toggle,
     Whole,
+    LayerAxis,
+    LayerEnd(i32),
     Prev,
     Next,
     Front,
@@ -1393,8 +1446,7 @@ fn find_ghost_near_ray(
     yaw_deg: f32,
     pitch_deg: f32,
     matches: &[bool],
-    whole: bool,
-    layer: usize,
+    slice: RenderSlice,
     max_dist: f64,
     max_perp: f64,
 ) -> Option<PlaceTarget> {
@@ -1411,11 +1463,9 @@ fn find_ghost_near_ray(
     let world_level = host.local_player().and_then(|p| p.entity().level(host));
     let states = palette_states(host, model);
     let mut best: Option<(PlaceTarget, f64)> = None;
-    let top_layer = model.layers.len().saturating_sub(1);
-    let only_layer = layer.min(top_layer);
     for &(lx, ly, lz, block) in &model.all_blocks {
         // 单层模式（含自动升层）只能放当前层的虚影，绝不提前放上层/下层
-        if !whole && ly as usize != only_layer {
+        if !slice.contains(lx as usize,ly as usize,lz as usize) {
             continue;
         }
         if !matches.get(block as usize).copied().unwrap_or(false) {
@@ -1477,8 +1527,7 @@ fn raycast_ghost_for_auto(
     yaw_deg: f32,
     pitch_deg: f32,
     matches: &[bool],
-    whole: bool,
-    layer: usize,
+    slice: RenderSlice,
     max_dist: f64,
 ) -> Option<PlaceTarget> {
     let yaw = f64::from(yaw_deg).to_radians();
@@ -1516,7 +1565,6 @@ fn raycast_ghost_for_auto(
     let mut t = 0.0f64;
     let world_level = host.local_player().and_then(|p| p.entity().level(host));
     let states = palette_states(host, model);
-    let top_layer = model.layers.len().saturating_sub(1);
     for _ in 0..96 {
         if t > max_dist {
             break;
@@ -1530,7 +1578,7 @@ fn raycast_ghost_for_auto(
             && (lz as usize) < model.size[2] as usize
             && ly >= 0
             && (ly as usize) < model.layers.len()
-            && (whole || ly as usize == layer.min(top_layer))
+            && slice.contains(lx as usize,ly as usize,lz as usize)
             && let Some(block) = ghost_block_at(model, lx as u16, ly as u16, lz as u16)
             && matches.get(block as usize).copied().unwrap_or(false)
         {
@@ -1910,7 +1958,7 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
     }else{clear_easy_hold();}
 
     // 分层搭建 + 自动升层：当前层的方块全部和世界一致后，自动翻到下一层继续自动放置
-    if !ui.whole && ui.auto_layer {
+    if ui.single_y() && ui.auto_layer {
         let tick_l = TICK_NO.load(Ordering::Relaxed);
         if tick_l % 10 == 0
             && let Some(model) = lock(&MODEL).clone()
@@ -1928,6 +1976,7 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
             }
         }
     }
+    let ui = lock(&UI).clone().unwrap_or_default();
     // 打开「自动放置」后不需要按右键：手里拿着虚影对应的方块就会自动补上
     // 速度仍按原版放置间隔：放置 1 格后冷却 4 tick（约 5 格/秒）
     let credit_now = {
@@ -1964,7 +2013,7 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
     let reach_eye = player_reach_eye(host, eye);
     // 优先按玩家真实视线直接命中准星虚影；没命中再找准星旁边很窄范围里的对应虚影
     let aimed = raycast_ghost_for_auto(
-        host, &model, origin, eye, yaw_deg, pitch_deg, &matches, ui.whole, ui.layer, AUTO_REACH,
+        host, &model, origin, eye, yaw_deg, pitch_deg, &matches, ui.slice(&model), AUTO_REACH,
     );
     let aimed=if ui.auto_use_hold{aimed.filter(|t|easy_visible(host,*t,reach_eye))}else{aimed};
     if ui.auto_use_hold{
@@ -1993,7 +2042,7 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
         if credit_now == 0 {
             return;
         }
-        let target = if ui.auto_use_hold{aimed}else{aimed.or_else(|| find_ghost_near_ray(host, &model, origin, eye, yaw_deg, pitch_deg, &matches, ui.whole, ui.layer, AUTO_REACH, 1.5))};
+        let target = if ui.auto_use_hold{aimed}else{aimed.or_else(|| find_ghost_near_ray(host, &model, origin, eye, yaw_deg, pitch_deg, &matches, ui.slice(&model), AUTO_REACH, 1.5))};
         if let Some(target) = target {
             let tick_now = TICK_NO.load(Ordering::Relaxed);
             if vanilla_try_place(host, &model, target, reach_eye, tick_now) {
@@ -2003,7 +2052,7 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
         }
         return;
     }
-    let target = if ui.auto_use_hold{aimed}else{aimed.or_else(|| find_ghost_near_ray(host, &model, origin, eye, yaw_deg, pitch_deg, &matches, ui.whole, ui.layer, AUTO_REACH, 1.5))};
+    let target = if ui.auto_use_hold{aimed}else{aimed.or_else(|| find_ghost_near_ray(host, &model, origin, eye, yaw_deg, pitch_deg, &matches, ui.slice(&model), AUTO_REACH, 1.5))};
     let Some(target) = target else {
         return;
     };
@@ -2051,7 +2100,7 @@ fn sync_preview_tick(host: &mut dyn ClientHost) {
         return;
     };
     let ui = lock(&UI).clone().unwrap_or_default();
-    let layer = if ui.whole { -1 } else { ui.layer.min(model.layers.len().saturating_sub(1)) as i32 };
+    let layer = if ui.single_y() { ui.slice(&model).min as i32 } else { -1 };
     let key = (model.name.clone(), origin, layer);
     if *lock(&LAST_SYNC) == Some(key.clone()) {
         return;
@@ -2196,11 +2245,13 @@ pub fn tick(host: &mut dyn ClientHost) {
         let ui = cached.get_or_insert_with(Ui::default);
         ui.layer = model.first;
         ui.preview = true;
-        ui.whole = true;
+        ui.layer_mode = LayerMode::All;
+        ui.layer_axis = 1;
+        ui.layer_end = model.first;
         if let Some(r) = &restored {
             if r.layer >= 0 {
                 ui.layer = (r.layer as usize).min(model.layers.len().saturating_sub(1));
-                ui.whole = false;
+                ui.layer_mode = LayerMode::Single;
             }
         }
     }
@@ -2554,7 +2605,7 @@ pub fn interaction_triggered(host:&mut dyn ClientHost,event: &mut InteractionKey
             let origin=current_origin(host,&model)?;
             let (eye,yaw,pitch)=strict_view(host)?;
             let matches=vec![true;model.palette.len()];
-            raycast_ghost_for_auto(host,&model,origin,eye,yaw,pitch,&matches,ui.whole,ui.layer,AUTO_REACH)
+            raycast_ghost_for_auto(host,&model,origin,eye,yaw,pitch,&matches,ui.slice(&model),AUTO_REACH)
                 .filter(|t|easy_visible(host,*t,eye))
         })();
         *lock(&EASY_HOLD)=Some(target.is_some());
@@ -2597,7 +2648,7 @@ fn ghost_instance(at: [f64; 3], tint: u32) -> ModelInstance {
 }
 
 /// 超大型投影虚影：按离相机最近的方块动态填满 TEXTURED_CAP 预算
-fn ensure_preview_selection(model: &Model, origin: [i32; 3], camera: [f64; 3], layer: Option<usize>) {
+fn ensure_preview_selection(model: &Model, origin: [i32; 3], camera: [f64; 3], layer: RenderSlice) {
     let model_gen = MODEL_GEN.load(Ordering::Relaxed);
     let cam_cell = [
         (camera[0] / PREVIEW_SELECT_CELL).floor() as i32,
@@ -2623,7 +2674,7 @@ fn compute_preview_selection(
     model: &Model,
     origin: [i32; 3],
     camera: [f64; 3],
-    layer: Option<usize>,
+    layer: RenderSlice,
     model_gen: u32,
     cam_cell: [i32; 3],
 ) -> PreviewSelect {
@@ -2631,9 +2682,6 @@ fn compute_preview_selection(
     let mut runs: Vec<(f32, u32, u32)> = Vec::new();
     let mut available: u64 = 0;
     for (yi, layer_runs) in model.layers.iter().enumerate() {
-        if layer.is_some_and(|ly| ly != yi) {
-            continue;
-        }
         let by0 = origin[1] as f64 + yi as f64;
         let by1 = by0 + 1.0;
         for (ri, run) in layer_runs.iter().enumerate() {
@@ -2646,9 +2694,10 @@ fn compute_preview_selection(
             {
                 continue;
             }
-            available += u64::from(run.len);
-            let bx0 = origin[0] as f64 + f64::from(run.x);
-            let bx1 = bx0 + f64::from(run.len);
+            let Some((lo,hi))=layer.allowed_run(run.x,yi,run.z,run.len) else {continue};
+            available += (hi-lo) as u64;
+            let bx0 = origin[0] as f64 + f64::from(run.x) + f64::from(lo);
+            let bx1 = bx0 + f64::from(hi-lo);
             let bz0 = origin[2] as f64 + f64::from(run.z);
             let bz1 = bz0 + 1.0;
             let dx = if camera[0] < bx0 {
@@ -2692,23 +2741,24 @@ fn compute_preview_selection(
             continue;
         };
         let bucket = grouped.entry(index).or_default();
-        let len = run.len as i32;
+        let Some((lo,hi))=layer.allowed_run(run.x,yi,run.z,run.len) else {continue};
+        let len=hi-lo;
         let cam_dx = (camera[0] - (origin[0] as f64 + f64::from(run.x))).floor() as i32;
-        let center = cam_dx.clamp(0, len - 1);
+        let center = cam_dx.clamp(lo, hi - 1);
         let mut left = center;
         let mut right = center + 1;
         let mut emitted = 0i32;
         let mut take_left = true;
         while emitted < len {
-            let dx = if take_left && left >= 0 {
+            let dx = if take_left && left >= lo {
                 let v = left;
                 left -= 1;
                 Some(v)
-            } else if right < len {
+            } else if right < hi {
                 let v = right;
                 right += 1;
                 Some(v)
-            } else if left >= 0 {
+            } else if left >= lo {
                 let v = left;
                 left -= 1;
                 Some(v)
@@ -2823,8 +2873,7 @@ pub fn submit(host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) 
     // 略压一点白，让浅色贴图在半透明时也能看清纹理
     let tint = (alpha << 24) | 0x00E8E8E8;
     let camera = event.view.camera;
-    let layer = ui.layer.min(model.layers.len().saturating_sub(1));
-    let base_y = origin[1] as f64;
+    let slice = ui.slice(&model);
     let placed_guard = lock(&PLACED);
     let placed_same = placed_guard.0.as_ref() == Some(&placed_key(&model, origin));
     let hidden = |lx: u16, ly: u16, lz: u16| -> bool {
@@ -2843,8 +2892,7 @@ pub fn submit(host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) 
 
     // 有原版贴图的方块：引擎每帧实例上限 16384，小投影全部显示；超大型投影按离相机最近
     // 动态选满 15500 格（不再全图隔格抽稀，移动视角后自动换到新区域），组顺序保持稳定不闪烁。
-    let select_layer = if ui.whole { None } else { Some(layer) };
-    ensure_preview_selection(&model, origin, camera, select_layer);
+    ensure_preview_selection(&model, origin, camera, slice);
     {
         let select_guard = lock(&PREVIEW_SELECT);
         if let Some(sel) = select_guard.as_ref() {
@@ -2872,72 +2920,19 @@ pub fn submit(host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) 
     }
 
     // 没打包贴图的方块：继续用彩色半透明方块近似
-    if ui.whole {
-        let boxes = &model.boxes;
-        if !boxes.is_empty() {
-            let max_boxes = (MAX_QUADS / 3).max(1);
-            let step = boxes.len().div_ceil(max_boxes).max(1);
-            for (index, ghost) in boxes.iter().enumerate() {
-                if index % step != 0 || has_model(ghost.block) {
-                    continue;
-                }
-                if quads.len() + 3 > MAX_QUADS {
-                    break;
-                }
-                let rgb = model
-                    .colors
-                    .get(ghost.block as usize)
-                    .copied()
-                    .unwrap_or(0x80D8FF);
-                // 只画还没放好的格子；整根柱子都放好时完全不画
-                for dx in 0..ghost.len {
-                    for ly in ghost.y0..ghost.y1 {
-                        if !hidden(ghost.x + dx, ly, ghost.z) && quads.len() + 3 <= MAX_QUADS {
-                            let cell = GhostBox { x: ghost.x + dx, z: ghost.z, len: 1, y0: ly, y1: ly + 1, block: ghost.block };
-                            push_box(&mut quads, &cell, origin, camera, rgb, alpha, depth);
-                        }
-                    }
-                }
-            }
-        }
-    } else if let Some(runs) = model.layers.get(layer) {
-        for run in runs {
-            if model
-                .palette_models
-                .get(run.block as usize)
-                .copied()
-                .flatten()
-                .is_some()
-            {
-                continue;
-            }
-            if quads.len() + 5 > MAX_QUADS {
-                break;
-            }
-            let rgb = model
-                .colors
-                .get(run.block as usize)
-                .copied()
-                .unwrap_or(0x80D8FF);
-            // 逐段只画还没放好的格
-            let mut seg_start: Option<u16> = None;
-            for dx in 0..=run.len {
-                let visible = dx < run.len && !hidden(run.x + dx, layer as u16, run.z);
-                match (visible, seg_start) {
-                    (true, None) => seg_start = Some(dx),
-                    (false, Some(start)) => {
-                        push_run(
-                            &mut quads,
-                            &Run { x: run.x + start, z: run.z, len: dx - start, block: run.block },
-                            origin,
-                            base_y + layer as f64 + 1.0,
-                            rgb,
-                            alpha,
-                            depth,
-                        );
-                        seg_start = None;
-                    }
-                    _ => {}
+    // Clip merged fallback geometry before applying the existing per-frame budget.
+    // Keep whole-building sampling and stop the clipped pass at the quad cap;
+    // do not add another full-model scan on every frame.
+    let step=if ui.layer_mode==LayerMode::All{model.boxes.len().div_ceil((MAX_QUADS/3).max(1)).max(1)}else{1};
+    'fallback: for (index,ghost) in model.boxes.iter().filter(|b|!has_model(b.block)).filter_map(|b|slice.clip_box(b)).enumerate() {
+        if index%step!=0{continue}
+        let rgb=model.colors.get(ghost.block as usize).copied().unwrap_or(0x80D8FF);
+        for dx in 0..ghost.len {
+            for ly in ghost.y0..ghost.y1 {
+                if quads.len()+3>MAX_QUADS{break 'fallback}
+                if !hidden(ghost.x+dx,ly,ghost.z){
+                    let cell=GhostBox{x:ghost.x+dx,z:ghost.z,len:1,y0:ly,y1:ly+1,block:ghost.block};
+                    push_box(&mut quads,&cell,origin,camera,rgb,alpha,depth);
                 }
             }
         }
@@ -2946,7 +2941,7 @@ pub fn submit(host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) 
     // 校验结果高亮：缺=红、错=橙、多=蓝，透视绘制的小方块（最多 300 个，避免超预算）
     if let Some(v) = lock(&VERIFY).as_ref() {
         for &(lx, ly, lz, kind) in v.cells.iter().take(300) {
-            if lx < 0 || ly < 0 || lz < 0 { continue; }
+            if lx < 0 || ly < 0 || lz < 0 || !slice.contains(lx as usize,ly as usize,lz as usize) { continue; }
             let rgb = match kind { 0 => 0xFF4040, 1 => 0xFFA000, _ => 0x40A0FF };
             let b = GhostBox {
                 x: lx as u16,
@@ -2968,8 +2963,8 @@ pub fn submit(host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) 
     let mut lines: Vec<WorldLine> = Vec::new();
     let (x0, z0) = (origin[0] as f64, origin[2] as f64);
     let (x1, z1) = (x0 + model.size[0] as f64, z0 + model.size[2] as f64);
-    let y_bottom = base_y + model.first as f64;
-    let y_top = base_y + model.last as f64 + 1.0;
+    let y_bottom = origin[1] as f64 + model.first as f64;
+    let y_top = origin[1] as f64 + model.last as f64 + 1.0;
     let far_box = 0x6050C8FF;
     for (a, b) in [
         ([x0, y_bottom, z0], [x1, y_bottom, z0]),
@@ -2987,18 +2982,22 @@ pub fn submit(host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) 
     ] {
         lines.push(WorldLine::new(a, b, far_box, 1.0, depth));
     }
-    let layer_y = base_y + layer as f64;
-    let here = 0xC0FFFFFF;
-    for (a, b) in [
-        ([x0, layer_y, z0], [x1, layer_y, z0]),
-        ([x1, layer_y, z0], [x1, layer_y, z1]),
-        ([x1, layer_y, z1], [x0, layer_y, z1]),
-        ([x0, layer_y, z1], [x0, layer_y, z0]),
-    ] {
-        lines.push(WorldLine::new(a, b, here, 1.5, depth));
+    if ui.layer_mode!=LayerMode::All{
+        let axis=slice.axis;let u=(axis+1)%3;let v=(axis+2)%3;
+        let lo=origin.map(f64::from);
+        let hi=std::array::from_fn::<_,3,_>(|i|lo[i]+model.size[i] as f64);
+        for bound in [slice.min,slice.max+1] {
+            let coords=[(lo[u],lo[v]),(hi[u],lo[v]),(hi[u],hi[v]),(lo[u],hi[v])];
+            for i in 0..4 {
+                let point=|j:usize|{let mut p=lo;p[axis]=lo[axis]+bound as f64;p[u]=coords[j].0;p[v]=coords[j].1;p};
+                lines.push(WorldLine::new(point(i),point((i+1)%4),0xC0FFFFFF,1.5,depth));
+            }
+        }
     }
     // 准星指着的虚影格：亮黄色描边，方便对照放置
-    if let Some(([ax, ay, az], _)) = *lock(&AIM_GHOST) {
+    if let Some(([ax, ay, az], _)) = *lock(&AIM_GHOST)
+        && [ax,ay,az].iter().zip(origin).all(|(&a,o)|a>=o)
+        && slice.contains((ax-origin[0]) as usize,(ay-origin[1]) as usize,(az-origin[2]) as usize) {
         let (hx0, hy0, hz0) = (ax as f64, ay as f64, az as f64);
         let (hx1, hy1, hz1) = (hx0 + 1.0, hy0 + 1.0, hz0 + 1.0);
         let hi = 0xFFFFD23C;
@@ -3321,7 +3320,7 @@ fn aim_ghost(
             && (lz as usize) < model.size[2] as usize
             && ly >= 0
             && (ly as usize) < model.layers.len()
-            && (ui.whole || ly as usize == ui.layer.min(model.layers.len().saturating_sub(1)))
+            && ui.slice(model).contains(lx as usize,ly as usize,lz as usize)
             && let Some(block) = ghost_block_at(model, lx as u16, ly as u16, lz as u16)
         {
             if !ghost_is_placed(model, origin, lx as u16, ly as u16, lz as u16) {
@@ -3816,7 +3815,7 @@ fn draw_main(_host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, hei
     // touch interception problem. Compact screens keep their entire menu.
     let right=width-panel-14.;
     if right>=95. && height>=130.{
-        let mut lines=vec![if ui.whole{"整栋预览".to_owned()}else{format!("第 {} 层",ui.layer+1)},
+        let mut lines=vec![lock(&MODEL).as_ref().map(|m|ui.range_name(m)).unwrap_or_else(||ui.mode_name().into()),
             format!("自动放置：{}",if ui.auto_place{"开"}else{"关"})];
         if let Some(origin)=*lock(&ORIGIN){lines.push(format!("X {} Y {} Z {}",origin[0],origin[1],origin[2]));}
         let (shown,available)=*lock(&PREVIEW_STAT);
@@ -4242,88 +4241,27 @@ fn draw_layer(host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, hei
         text_line(draw, "还没加载蓝图：先返回主菜单点「加载蓝图」", 0xFFA8A8A8, x, col_w, &mut y);
         return;
     };
-    let layers = model.layers.len().max(1);
-    let layer = ui.layer.min(layers.saturating_sub(1));
-    let layer_blocks: u64 = model
-        .layers
-        .get(layer)
-        .map(|runs| runs.iter().map(|run| u64::from(run.len)).sum())
-        .unwrap_or(0);
-    text_line(
-        draw,
-        &format!(
-            "{} · {}×{}×{} · 第 {}/{} 层（本层 {} 格）",
-            model.name, model.size[0], model.size[1], model.size[2], layer + 1, layers, layer_blocks
-        ),
-        0xFFFFFFFF,
-        x,
-        col_w,
-        &mut y,
-    );
-    if let Some((_, block)) = *lock(&AIM_GHOST) {
-        let (name, base, props) = ghost_text(host, &model, block);
-        let _ = base;
-        let line = if props.is_empty() {
-            format!("准星所指虚影：{name}")
-        } else {
-            format!("准星所指虚影：{name}（{props}）")
-        };
-        text_line(draw, &line, 0xFFFFE680, x, col_w, &mut y);
-    } else {
-        text_line(draw, "把准星对准虚影方块，这里会显示它是什么方块", 0xFFA8A8A8, x, col_w, &mut y);
+    let slice=ui.slice(&model);
+    text_line(draw,&format!("{} · {}",model.name,ui.range_name(&model)),0xFFFFFFFF,x,col_w,&mut y);
+    draw_buttons(draw,x,y,col_w,&[
+        (Target::Button(Btn::Whole),format!("模式：{}",ui.mode_name())),
+        (Target::Button(Btn::LayerAxis),format!("轴：{}",["X","Y","Z"][ui.layer_axis])),
+    ],hits); y+=30.;
+    let mut bounds=vec![(Target::Button(Btn::Prev),"起点 −".into()),(Target::Button(Btn::Next),"起点 +".into())];
+    if ui.layer_mode==LayerMode::Range{
+        bounds.push((Target::Button(Btn::LayerEnd(-1)),"终点 −".into()));
+        bounds.push((Target::Button(Btn::LayerEnd(1)),"终点 +".into()));
     }
-    y += 6.0;
-    draw_buttons(
-        draw,
-        x,
-        y,
-        col_w,
-        &[(
-            Target::Button(Btn::Whole),
-            if ui.whole { "预览：整栋（点击切单层）".to_string() } else { "预览：单层（点击切整栋）".to_string() },
-        )],
-        hits,
-    );
-    y += 28.0;
-    draw_buttons(
-        draw,
-        x,
-        y,
-        col_w,
-        &[
-            (Target::Button(Btn::Prev), "◀ 上一层".to_string()),
-            (Target::Button(Btn::Next), "下一层 ▶".to_string()),
-        ],
-        hits,
-    );
-    y += 34.0;
-    let _ = host;
-    draw_buttons(
-        draw,
-        x,
-        y,
-        col_w,
-        &[(
-            Target::Button(Btn::AutoLayer),
-            if ui.auto_layer { "自动升层：开（本层完自动搭上层）".to_string() } else { "自动升层：关".to_string() },
-        )],
-        hits,
-    );
-    y += 30.0;
-    text_line(
-        draw,
-        if ui.whole {
-            "当前显示整栋虚影。切到「单层」后只显示当前这一层，照着铺完这层再翻下一层。"
-        } else if ui.auto_layer {
-            "当前只显示这一层；打开自动放置后，本层全部放完会自动翻到下一层继续搭。"
-        } else {
-            "当前只显示这一层的虚影；铺完这层后点「下一层」继续，整栋轮廓可随时切回。"
-        },
-        0xFFA8A8A8,
-        x,
-        col_w,
-        &mut y,
-    );
+    draw_buttons(draw,x,y,col_w,&bounds,hits);y+=30.;
+    let auto=if !ui.single_y(){"自动升层：仅Y轴单层"}else if ui.auto_layer{"自动升层：开"}else{"自动升层：关"};
+    draw_buttons(draw,x,y,col_w,&[(Target::Button(Btn::AutoLayer),auto.into())],hits);y+=29.;
+    if y+15.<height{
+        let axis=ui.layer_axis;
+        let pos=lock(&ORIGIN).map(|o|format!(" · 世界坐标 {}–{}",o[axis]+slice.min as i32,o[axis]+slice.max as i32)).unwrap_or_default();
+        text_line(draw,&format!("局部范围 {}–{}{}",slice.min+1,slice.max+1,pos),0xFFA8A8A8,x,col_w,&mut y);
+    }
+    if y+15.<height{text_line(draw,"渲染和简易放置共用范围；额外范围在本次加载有效。",0xFFA8A8A8,x,col_w,&mut y);}
+    let _=host;
 }
 
 fn draw_auto(draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits: &mut Vec<(Target, [f32; 4])>) {
@@ -4338,12 +4276,7 @@ fn draw_auto(draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits:
         text_line(draw, "还没加载蓝图：先返回主菜单点「加载蓝图」", 0xFFA8A8A8, x, col_w, &mut y);
         return;
     };
-    let layer = ui.layer.min(model.layers.len().saturating_sub(1));
-    let mode = if ui.whole {
-        "整栋".to_string()
-    } else {
-        format!("第 {}/{} 层", layer + 1, model.layers.len().max(1))
-    };
+    let mode=ui.range_name(&model);
     text_line(
         draw,
         &format!("{} · 放置范围：{}", model.name, mode),
@@ -4368,7 +4301,7 @@ fn draw_auto(draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits:
     }
     y += 6.0;
     draw_buttons(draw,x,y,col_w,&[
-        (Target::Button(Btn::Whole),if ui.whole{"整栋".into()}else{"单层".into()}),
+        (Target::Button(Btn::Whole),ui.mode_name().into()),
         (Target::AutoPlaceToggle,if ui.auto_place{"自动放置：开".into()}else{"自动放置：关".into()}),
     ],hits);
     y += 32.;
@@ -4588,14 +4521,13 @@ fn draw_placement(draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, 
 
     let info = match &model {
         Some(model) => format!(
-            "{} · {}×{}×{} · {} 格 · 第 {}/{} 层",
+            "{} · {}×{}×{} · {} 格 · {}",
             model.name,
             model.size[0],
             model.size[1],
             model.size[2],
             model.total,
-            ui.layer.min(model.layers.len().saturating_sub(1)) + 1,
-            model.layers.len()
+            ui.range_name(model)
         ),
         None => "还没加载投影：先返回主菜单点「加载蓝图」".to_string(),
     };
@@ -4673,7 +4605,7 @@ fn draw_placement(draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, 
         26.0,
         &[
             (Target::Button(Btn::Toggle), format!("预览:{}", if ui.preview { "开" } else { "关" })),
-            (Target::Button(Btn::Whole), format!("显示:{}", if ui.whole { "整栋" } else { "单层" })),
+            (Target::Button(Btn::Whole), format!("显示:{}", ui.mode_name())),
             (Target::Button(Btn::Prev), "◀ 上层".to_string()),
             (Target::Button(Btn::Next), "下层 ▶".to_string()),
         ],
@@ -4723,14 +4655,14 @@ fn draw_config(draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hit
             ),
             (
                 Target::Button(Btn::Whole),
-                if ui.whole { "显示:整栋" } else { "显示:单层" }.to_string(),
+                format!("显示:{}",ui.mode_name()),
             ),
             (Target::Button(Btn::Alpha), alpha_label.to_string()),
         ],
         hits,
     );
     y += 34.0;
-    let tip = "整栋模式会把连续层合并成彩色方块柱；单层模式只显示当前一层，可用滚轮或上层/下层切换。";
+    let tip = "在分层搭建中选择 X/Y/Z 轴、单层、以上、以下或范围；简易放置只使用可见范围。";
     let fitted = cut(draw, tip, col_w);
     draw.text(&fitted, [x, y], 0xFFA8A8A8, true);
 }
@@ -5320,6 +5252,7 @@ fn act(host: &mut dyn ClientHost, target: Target) {
             }
         }
         Target::QuickBuild => {
+            if lock(&UI).as_ref().is_some_and(|u|u.layer_mode!=LayerMode::All){set_status("一键搭建生成整栋，请先选择整栋范围。",true);return;}
             let Some(model) = lock(&MODEL).clone() else {
                 set_status("先加载蓝图，再点一键搭建", true);
                 return;
@@ -5349,6 +5282,7 @@ fn act(host: &mut dyn ClientHost, target: Target) {
             }
         }
         Target::ChestBuild => {
+            if lock(&UI).as_ref().is_some_and(|u|u.layer_mode!=LayerMode::All){set_status("箱子搭建生成整栋，请先选择整栋范围。",true);return;}
             let Some(model) = lock(&MODEL).clone() else {
                 set_status("先加载或保存一个蓝图，再点扫描箱子一键搭建", true);
                 return;
@@ -5696,13 +5630,34 @@ fn act(host: &mut dyn ClientHost, target: Target) {
             }
             Btn::Whole => {
                 if let Some(ui) = lock(&UI).as_mut() {
-                    ui.whole = !ui.whole;
+                    ui.layer_mode=ui.layer_mode.next();
+                    if ui.layer_mode==LayerMode::Range {ui.layer_end=ui.layer;}
+                    clear_easy_hold(); *lock(&AIM_GHOST)=None;
+                }
+            }
+            Btn::LayerAxis => {
+                if let Some(ui)=lock(&UI).as_mut(){
+                    ui.layer_axis=(ui.layer_axis+1)%3;
+                    ui.layer=0;ui.layer_end=0;
+                    clear_easy_hold(); *lock(&AIM_GHOST)=None;
+                }
+            }
+            Btn::LayerEnd(delta) => {
+                if let Some(model)=lock(&MODEL).clone(){
+                    if let Some(ui)=lock(&UI).as_mut(){
+                        if ui.layer_mode==LayerMode::Range{
+                            let top=model.size[ui.layer_axis].saturating_sub(1).max(0);
+                            ui.layer_end=(ui.layer_end as i32+delta).clamp(ui.layer as i32,top) as usize;
+                            clear_easy_hold(); *lock(&AIM_GHOST)=None;
+                        }
+                    }
                 }
             }
             Btn::Prev => step_layer(-1),
             Btn::Next => step_layer(1),
             Btn::AutoLayer => {
                 if let Some(ui) = lock(&UI).as_mut() {
+                    if !ui.single_y(){set_status("自动升层仅支持Y轴单层。",false);return;}
                     ui.auto_layer = !ui.auto_layer;
                     let on = ui.auto_layer;
                     set_status(
@@ -6155,17 +6110,48 @@ fn step_layer(direction: i32) {
     let Some(ui) = cached.as_mut() else {
         return;
     };
-    let mut layer = ui.layer as i32 + direction;
-    while layer >= 0 && (layer as usize) < model.layers.len() {
-        if !model.layers[layer as usize].is_empty() {
-            ui.layer = layer as usize;
-            return;
-        }
-        layer += direction;
-    }
+    let top=model.size[ui.layer_axis].saturating_sub(1).max(0);
+    let next=(ui.layer as i32+direction).clamp(0,top) as usize;
+    ui.layer=if ui.layer_mode==LayerMode::Range{next.min(ui.layer_end)}else{next};
+    clear_easy_hold(); *lock(&AIM_GHOST)=None;
 }
 
 /// 客户端 tick 里的解析推进（供钩子调用）
 pub fn tick_hook(host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
     tick(host);
+}
+
+#[cfg(test)]
+#[test]
+fn render_ranges_share_inclusive_axis_boundaries(){
+    let size=[8,6,9];
+    for axis in 0..3 {
+        let top=(size[axis]-1) as usize;
+        for (mode,a,b,lo,hi) in [(LayerMode::All,2,3,0,top),(LayerMode::Single,2,4,2,2),(LayerMode::Above,2,3,2,top),(LayerMode::Below,2,3,0,2),(LayerMode::Range,4,2,2,4),(LayerMode::Range,100,100,top,top)]{
+            let slice=RenderSlice::new(size,axis,mode,a,b);
+            assert_eq!((slice.min,slice.max),(lo,hi));
+            for y in 0..6 {for z in 0..9 {
+                let selected: Vec<_>=(0..8).filter(|&x|slice.contains(x,y,z)).collect();
+                let run:Vec<_>=slice.allowed_run(0,y,z as u16,8).map(|(a,b)|(a as usize..b as usize).collect()).unwrap_or_default();
+                assert_eq!(selected,run);
+                let b=GhostBox{x:0,z:z as u16,len:8,y0:y as u16,y1:y as u16+1,block:0};
+                let clipped:Vec<_>=slice.clip_box(&b).map(|b|(b.x as usize..b.x as usize+b.len as usize).collect()).unwrap_or_default();
+                assert_eq!(selected,clipped);
+            }}
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn textured_selection_counts_only_clipped_runs(){
+    let layers=vec![vec![Run{x:2,z:1,len:5,block:0},Run{x:0,z:2,len:3,block:0}];4];
+    let model=Model{name:"fixture".into(),size:[8,4,4],boxes:build_boxes(&layers),layers,colors:vec![0],palette_models:vec![Some(0)],all_blocks:vec![],first:0,last:3,total:32,simplified:false,materials:vec![],palette:vec!["minecraft:stone".into()],box_cols:HashMap::new()};
+    for (axis,mode,a,b) in [(0,LayerMode::Range,3,5),(1,LayerMode::Above,2,0),(2,LayerMode::Below,1,0),(0,LayerMode::Single,0,0)]{
+        let slice=RenderSlice::new(model.size,axis,mode,a,b);
+        let want: BTreeSet<_>=model.layers.iter().enumerate().flat_map(|(y,rs)|rs.iter().flat_map(move |r|(r.x..r.x+r.len).map(move |x|(x,y as u16,r.z)))).filter(|&(x,y,z)|slice.contains(x as usize,y as usize,z as usize)).collect();
+        let result=compute_preview_selection(&model,[10,20,30],[10.,20.,30.],slice,0,[0,0,0]);
+        let actual:BTreeSet<_>=result.groups.iter().flat_map(|(_,cells)|cells.iter().copied()).collect();
+        assert_eq!(actual,want);assert_eq!(result.available,want.len() as u64);assert_eq!(result.shown,want.len());
+    }
 }
