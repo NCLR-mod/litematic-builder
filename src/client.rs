@@ -53,6 +53,7 @@ static SERVER_DIM: Mutex<Option<String>> = Mutex::new(None);
 pub fn on_client_level_load(host: &dyn ClientHost, dimension: &str) {
     if lock_server_dim().is_some() { finish_layer_session(host); }
     clear_easy_hold();
+    *lock(&LAYER_PASS)=None;
     *lock(&PLACED)=(None,PlacedCache::new(),PlacedScan::new());
     lock(&AUTO_PENDING).clear();
     lock(&VANILLA_PENDING).clear();
@@ -1275,6 +1276,7 @@ fn set_status(text: impl Into<String>, bad: bool) {
 /// 清掉客户端当前投影的本地虚影/落点/材料与进度缓存（卸载或完工自动卸载共用）
 fn clear_local_blueprint() {
     clear_easy_hold();
+    *lock(&LAYER_PASS)=None;
     *lock(&MODEL) = None;
     MODEL_GEN.fetch_add(1, Ordering::Relaxed);
     *lock(&ORIGIN) = None;
@@ -2391,31 +2393,144 @@ fn vanilla_try_place(
     }
 }
 
-/// 这一层的每一格在世界里都已经是蓝图目标状态（含水源位置）
-fn layer_finished(host: &dyn ClientHost, model: &Model, origin: [i32; 3], layer: usize) -> bool {
-    let Some(player) = host.local_player() else { return false; };
-    let Some(level) = player.entity().level(host) else { return false; };
-    let Some(runs) = model.layers.get(layer) else { return false; };
-    for run in runs {
-        let Some(text) = model.palette.get(run.block as usize) else { return false; };
-        let Some(target) = host.block_state_id(text) else { return false; };
-        for dx in 0..run.len {
-            let p = [
-                origin[0] + run.x as i32 + dx as i32,
-                origin[1] + layer as i32,
-                origin[2] + run.z as i32,
-            ];
-            // 只比对方块种类：楼梯/栅栏/箱子/水源等状态会随周围环境变化，
-            // 按完整状态比对会导致这一层永远“没搭完”或误判
-            match level.block_state(host, p) {
-                Some(actual) if state_matches(Some(actual), Some(target)) => {}
-                None if level.is_loaded(host, p) => return false,
-                None => return false,
-                _ => return false,
-            }
+// A native batch reads the actual client chunks. Keep the preparation bounded
+// per tick and require a single fresh whole-layer snapshot before advancing.
+// Without a block-change revision API, a multi-tick prefix alone cannot prove
+// that earlier cells are still correct. Very large/incomplete layers therefore
+// require manual advance rather than risking a hook timeout or false success.
+const LAYER_VERIFY_BATCH:usize=128;
+const LAYER_SNAPSHOT_CAP:usize=16_384;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct LayerVerifyKey { generation:u32, origin:[i32;3], layer:usize }
+#[derive(Clone,Copy,Default)]
+struct LayerCursor { run:usize, dx:u16 }
+fn layer_count(runs:&[Run],simplified:bool)->Option<usize>{
+    if simplified||runs.len()>LAYER_SNAPSHOT_CAP{return None}
+    runs.iter().try_fold(0usize,|n,r|{
+        let n=n.checked_add(usize::from(r.len))?;
+        (n<=LAYER_SNAPSHOT_CAP).then_some(n)
+    })
+}
+impl LayerCursor {
+    fn chunk(&mut self,runs:&[Run],origin:[i32;3],layer:usize,limit:usize)->Option<(Vec<[i32;3]>,Vec<u16>)>{
+        let y=u16::try_from(layer).ok()?;
+        let mut positions=Vec::with_capacity(limit);
+        let mut blocks=Vec::with_capacity(limit);
+        while positions.len()<limit {
+            let Some(r)=runs.get(self.run)else{break};
+            if self.dx>=r.len{self.run+=1;self.dx=0;continue}
+            let x=r.x.checked_add(self.dx)?;
+            positions.push(placed_world(origin,(x,y,r.z))?);
+            blocks.push(r.block);
+            self.dx+=1;
+            if self.dx==r.len{self.run+=1;self.dx=0;}
         }
+        Some((positions,blocks))
     }
-    true
+}
+struct LayerPass {
+    key:LayerVerifyKey,count:Option<usize>,cursor:LayerCursor,
+    verified:Vec<u32>,warned:bool,retry_since:Option<u32>,
+}
+impl LayerPass {
+    fn new(key:LayerVerifyKey,runs:&[Run],simplified:bool)->Self{
+        let count=layer_count(runs,simplified);
+        Self{key,count,cursor:LayerCursor::default(),verified:Vec::new(),warned:false,retry_since:None}
+    }
+    fn restart(&mut self){self.cursor=LayerCursor::default();self.verified.clear();}
+}
+static LAYER_PASS:Mutex<Option<LayerPass>>=Mutex::new(None);
+fn raw_snapshot_matches(actual:&[Option<u32>],verified:&[u32])->bool{
+    actual.len()==verified.len()&&actual.iter().zip(verified).all(|(a,b)|*a==Some(*b))
+}
+fn layer_finished(host: &dyn ClientHost, model: &Model, origin: [i32; 3], layer: usize) -> bool {
+    let Some(player)=host.local_player()else{return false};
+    if player.entity().level(host).is_none(){return false}
+    let Some(runs)=model.layers.get(layer)else{return false};
+    let key=LayerVerifyKey{generation:MODEL_GEN.load(Ordering::Relaxed),origin,layer};
+    let mut slot=lock(&LAYER_PASS);
+    if slot.as_ref().is_none_or(|p|p.key!=key){*slot=Some(LayerPass::new(key,runs,model.simplified));}
+    let pass=slot.as_mut().unwrap();
+    let Some(count)=pass.count else{
+        if !pass.warned {
+            pass.warned=true;
+            set_status("本层超过安全校验上限或蓝图已简化，请手动翻层；简易放置仍可用。",false);
+        }
+        return false
+    };
+    if count==0{return true}
+    let now=TICK_NO.load(Ordering::Relaxed);
+    if pass.retry_since.is_some_and(|tick|now.wrapping_sub(tick)<10){return false}
+    // An unfinished or unavailable batch is retried at the previous half-second
+    // cadence; successful batches can advance their bounded cursor every tick.
+    pass.retry_since=Some(now);
+    let mut cursor=pass.cursor;
+    let limit=(count-pass.verified.len()).min(LAYER_VERIFY_BATCH);
+    let Some((positions,blocks))=cursor.chunk(runs,origin,layer,limit)else{pass.restart();return false};
+    if positions.len()!=limit{pass.restart();return false}
+    let Some(raw)=host.client_block_states(&positions)else{return false};
+    if raw.len()!=positions.len(){return false}
+    let mut expected=HashMap::<u16,Option<BlockState>>::new();
+    let mut actual=HashMap::<u32,Option<BlockState>>::new();
+    let mut checked=Vec::with_capacity(limit);
+    for (id,block) in raw.into_iter().zip(blocks) {
+        let Some(id)=id else{return false};
+        let target=*expected.entry(block).or_insert_with(||model.palette.get(block as usize).and_then(|text|host.block_state_id(text)));
+        let found=*actual.entry(id).or_insert_with(||host.block_state_from_id(id));
+        if !state_matches(found,target){return false}
+        checked.push(id);
+    }
+    pass.cursor=cursor;
+    pass.verified.extend(checked);
+    pass.retry_since=None;
+    if pass.verified.len()!=count{return false}
+    // Small layers were checked in exactly one native snapshot. For larger
+    // layers re-read ALL positions together and compare the exact numeric
+    // states proven during preparation, without thousands of metadata calls.
+    let complete=if count<=LAYER_VERIFY_BATCH {true}else{
+        LayerCursor::default().chunk(runs,origin,layer,count)
+            .filter(|(positions,_)|positions.len()==count)
+            .and_then(|(positions,_)|host.client_block_states(&positions))
+            .is_some_and(|raw|raw_snapshot_matches(&raw,&pass.verified))
+    };
+    pass.restart();
+    if !complete{pass.retry_since=Some(now);}
+    complete
+}
+#[cfg(test)]
+#[test]
+fn auto_layer_snapshot_is_bounded_exact_and_never_accepts_truncated_model(){
+    let runs:Vec<_>=(0..128).map(|z|Run{x:0,z,len:128,block:0}).collect();
+    assert_eq!(layer_count(&runs,false),Some(LAYER_SNAPSHOT_CAP));
+    assert_eq!(layer_count(&runs,true),None);
+    let mut huge=runs.clone();huge.push(Run{x:0,z:128,len:1,block:0});
+    assert_eq!(layer_count(&huge,false),None);
+    let mut cursor=LayerCursor::default();
+    let origin=[-200,-40,-300];
+    let mut all=Vec::new();
+    for _ in 0..128 {
+        let (positions,blocks)=cursor.chunk(&runs,origin,3,LAYER_VERIFY_BATCH).unwrap();
+        assert_eq!(positions.len(),LAYER_VERIFY_BATCH);
+        assert!(blocks.iter().all(|b|*b==0));
+        all.extend(positions);
+    }
+    assert_eq!(all.len(),LAYER_SNAPSHOT_CAP);
+    assert_eq!(all[0],[-200,-37,-300]);
+    assert_eq!(all[LAYER_SNAPSHOT_CAP-1],[-73,-37,-173]);
+    assert_eq!(LayerCursor::default().chunk(&runs,origin,3,LAYER_SNAPSHOT_CAP).unwrap().0,all);
+    assert!(LayerCursor::default().chunk(&runs,[i32::MAX,0,0],3,2).is_none());
+    let verified=vec![7;LAYER_SNAPSHOT_CAP];let mut raw=vec![Some(7);LAYER_SNAPSHOT_CAP];
+    assert!(raw_snapshot_matches(&raw,&verified));
+    raw[0]=Some(8);assert!(!raw_snapshot_matches(&raw,&verified)); // earlier cell changed
+    raw[0]=None;assert!(!raw_snapshot_matches(&raw,&verified)); // chunk now unloaded
+    raw[0]=Some(7);raw.pop();assert!(!raw_snapshot_matches(&raw,&verified)); // short host reply
+    let key=LayerVerifyKey{generation:1,origin,layer:3};
+    let mut pass=LayerPass::new(key,&runs,false);
+    pass.verified.push(7);pass.cursor.run=1;pass.restart();
+    assert!(pass.verified.is_empty()&&pass.cursor.run==0);
+    assert_ne!(key,LayerVerifyKey{generation:2,..key});
+    assert_ne!(key,LayerVerifyKey{origin:[0,0,0],..key});
+    assert_ne!(key,LayerVerifyKey{layer:4,..key});
 }
 
 fn auto_place_tick(host: &mut dyn ClientHost) {
@@ -2453,13 +2568,11 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
 
     // 分层搭建 + 自动升层：当前层的方块全部和世界一致后，自动翻到下一层继续自动放置
     if ui.single_y() && ui.auto_layer {
-        let tick_l = TICK_NO.load(Ordering::Relaxed);
-        if tick_l % 10 == 0
-            && let Some(model) = lock(&MODEL).clone()
+        if let Some(model) = lock(&MODEL).clone()
             && let Some(origin) = current_origin(host, &model)
         {
             let layer = ui.layer.min(model.layers.len().saturating_sub(1));
-            if layer_finished(host, &model, origin, layer) {
+            if layer + 1 < model.layers.len() && layer_finished(host, &model, origin, layer) {
                 let next = (layer + 1).min(model.layers.len().saturating_sub(1));
                 if next != layer
                     && let Some(ui_mut) = lock(&UI).as_mut()
@@ -2767,6 +2880,7 @@ pub fn tick(host: &mut dyn ClientHost) {
     *lock(&STEP) = 1;
     *lock(&MODEL) = Some(model);
     MODEL_GEN.fetch_add(1, Ordering::Relaxed);
+    *lock(&LAYER_PASS)=None;
     *lock(&PREVIEW_SELECT) = None;
     *lock(&PALETTE_STATES) = None;
     *lock(&PALETTE_ITEMS) = None;
@@ -5026,7 +5140,7 @@ fn draw_layer(host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, hei
         let pos=lock(&ORIGIN).map(|o|format!(" · 世界坐标 {}–{}",o[axis]+slice.min as i32,o[axis]+slice.max as i32)).unwrap_or_default();
         text_line(draw,&format!("局部范围 {}–{}{}",slice.min+1,slice.max+1,pos),0xFFA8A8A8,x,col_w,&mut y);
     }
-    if y+15.<height{text_line(draw,"渲染和简易放置共用范围；额外范围在本次加载有效。",0xFFA8A8A8,x,col_w,&mut y);}
+    if y+15.<height{text_line(draw,"渲染与简易放置共用范围；超16384格或简化层请手动翻层。",0xFFA8A8A8,x,col_w,&mut y);}
     let _=host;
 }
 
