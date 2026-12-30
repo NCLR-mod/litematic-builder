@@ -179,7 +179,7 @@ pub fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext) {
     let [w, h] = draw.size();
     *GUI.lock().unwrap() = [w, h];
     // 调整投影位置期间，右侧位置让给调整面板，材料清单暂时隐藏
-    if crate::client::spirit_active() || !crate::client::material_hud_enabled() {
+    if host.mod_screen().is_some()||host.observed_screen_id().is_some()||!host.playing()||crate::client::spirit_active() || !crate::client::material_hud_enabled() {
         *GESTURE.lock().unwrap()=Gesture::None;
         *RECT.lock().unwrap() = [0.0; 4];
         return;
@@ -529,7 +529,7 @@ pub fn touch(event: &mut TouchInputEvent) -> Flow {
             let mut gesture = GESTURE.lock().unwrap();
             let flow = match *gesture {
                 Gesture::Header { id, moved, .. } if id == event.id => {
-                    if !moved {
+                    if event.phase==2&&!moved {
                         let mut collapsed = COLLAPSED.lock().unwrap();
                         *collapsed = !*collapsed;
                     }
@@ -538,7 +538,7 @@ pub fn touch(event: &mut TouchInputEvent) -> Flow {
                 Gesture::Slide { id, .. } if id == event.id => Flow::Cancel,
                 _ => Flow::Continue,
             };
-            *gesture = Gesture::None;
+            if flow==Flow::Cancel{*gesture = Gesture::None;}
             flow
         }
         _ => Flow::Continue,

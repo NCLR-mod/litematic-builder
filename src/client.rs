@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use mod_api::prelude::*;
 use mod_api::{
-    BlockState, BlockFace, ClipBlock, ClipFluid, CrosshairTarget, Camera, CameraPoseEvent, CameraType, CameraTypeCycleEvent, ClientHost, ClientTickPostEvent, EntityRef, Hand, LevelRef, HostBlockStates, InteractionAttempt, InteractionKey, InteractionKeyMappingTriggeredEvent, ItemKey, ConfigPath, ConfigEntryKind, ConfigFiles, DrawContext, Flow, GuiLayer, GuiLayerDrawEvent,
+    BlockState, BlockFace, ClipBlock, ClipFluid, CrosshairTarget, Camera, CameraPoseEvent, CameraType, CameraTypeCycleEvent, ClientHost, ClientTickPostEvent, EntityRef, Hand, LevelRef, HostBlockStates, InteractionAttempt, InteractionKey, InteractionKeyMappingTriggeredEvent, ItemKey, ConfigPath, ConfigEntryKind, ConfigFiles, DataFileImport, DrawContext, Flow, GuiLayer, GuiLayerDrawEvent,
     GuiLayerPlacement, GuiRenderPostEvent, MouseScrollingEvent, MovementInputEvent, RegisterGuiLayersEvent, SubmitCustomGeometryEvent, Text,
     ModelInstance, ModelRef, TouchInputEvent, WorldDepth, WorldLine, WorldQuad,
     LightCoords, Overlay,
@@ -645,6 +645,13 @@ static AIM_TICK: Mutex<u32> = Mutex::new(u32::MAX);
 static AUTO_CREDIT: Mutex<u32> = Mutex::new(0);
 /// 原版 Minecraft.handleKeybinds 按住右键的间隔：放置后 use_delay = 4，即每 4 tick 放 1 格（约 5 格/秒）
 static AUTO_COOLDOWN: Mutex<u32> = Mutex::new(0);
+/// Native vanilla servers retain their four-tick use cadence. Our existing
+/// server-assisted path can request another cell after two ticks, only
+/// when the previous real block placement was confirmed.
+fn placement_cooldown(assisted:bool)->u32{if assisted{2}else{4}}
+#[test]fn assisted_placement_is_faster_without_changing_vanilla_cadence(){
+    assert_eq!(placement_cooldown(true),2);assert_eq!(placement_cooldown(false),4);
+}
 // Easy Place is armed by the initial use press on an actual visible schematic
 // cell, not by later sweeping a held mouse button across a blueprint.
 static EASY_HOLD: Mutex<Option<bool>> = Mutex::new(None);
@@ -1092,7 +1099,6 @@ enum Btn {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MainBtn {
     PlaceList,
-    PlacementConfig,
     Loaded,
     Load,
     RegionEditor,
@@ -1126,6 +1132,7 @@ enum Target {
     Row(usize),
     Page(i32),
     Refresh,
+    ImportNative,
     Unload,
     /// 左上角收起时的「投影」按钮
     Tab,
@@ -1170,6 +1177,37 @@ enum Target {
 const SCAN_DEPTH: u8 = 3;
 /// 扫描诊断：列表为空时逐行显示在界面上（哪层目录、列出几项、原始错误）
 static SCAN_NOTES: Mutex<Option<Vec<String>>> = Mutex::new(None);
+static IMPORT_REQUEST:AtomicBool=AtomicBool::new(false);
+static IMPORT_ACTIVE:AtomicBool=AtomicBool::new(false);
+const NATIVE_IMPORT_MOD:&str="litematic_builder";
+const NATIVE_IMPORT_EXT:&str="litematic";
+/// Opening the platform picker is deferred to the client tick rather than
+/// UI input dispatch. Done/Unavailable are consumed exactly once by the SDK.
+fn poll_native_import(host:&dyn ClientHost){
+    if IMPORT_REQUEST.swap(false,Ordering::Relaxed){
+        if IMPORT_ACTIVE.load(Ordering::Relaxed){set_status("文件选择器已打开",false);}
+        else if host.pick_data_files(NATIVE_IMPORT_MOD,&[NATIVE_IMPORT_EXT.to_owned()]){
+            IMPORT_ACTIVE.store(true,Ordering::Relaxed);set_status("正在等待系统文件选择",false);
+        }else{
+            set_status("当前启动器无法打开原生文件选择器，可手动导入 .litematic",true);
+        }
+    }
+    if !IMPORT_ACTIVE.load(Ordering::Relaxed){return}
+    match host.data_file_import(NATIVE_IMPORT_MOD){
+        DataFileImport::Picking=>{},
+        DataFileImport::Done{copied}=>{
+            IMPORT_ACTIVE.store(false,Ordering::Relaxed);
+            if copied>0{
+                WANT_LIST.store(true,Ordering::Relaxed);
+                set_status(format!("已从系统文件导入 {copied} 个蓝图，刷新后选择加载"),false);
+            }else{set_status("没有导入文件（已取消或文件不符合要求）",false);}
+        }
+        DataFileImport::Unavailable=>{
+            IMPORT_ACTIVE.store(false,Ordering::Relaxed);set_status("系统文件选择器不可用",true);
+        }
+        _=>{IMPORT_ACTIVE.store(false,Ordering::Relaxed);}
+    }
+}
 
 fn human_len(n: u64) -> String {
     if n >= 1 << 20 {
@@ -2654,7 +2692,7 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
             if vanilla_try_place(host, &model, target, reach_eye, tick_now) {
                 *lock(&EASY_PRESS)=None;
                 *lock(&AUTO_CREDIT) = 0;
-                *lock(&AUTO_COOLDOWN) = 4;
+                *lock(&AUTO_COOLDOWN) = placement_cooldown(false);
             }
         }
         return;
@@ -2687,7 +2725,7 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
     if crate::bridge::send(host, &req) {
         *lock(&EASY_PRESS)=None;
         *lock(&AUTO_CREDIT) = 0;
-        *lock(&AUTO_COOLDOWN) = 4;
+        *lock(&AUTO_COOLDOWN) = placement_cooldown(true);
         let mut pending = lock(&AUTO_PENDING);
         for (p, _) in &cells {
             let local = (
@@ -2786,16 +2824,18 @@ pub fn tick(host: &mut dyn ClientHost) {
     }
     placement_hold_tick(host, tick_no);
     spirit_tick(host);
+    // Consume real block acknowledgments before attempting the next cell.
+    scan_placed_tick(host);
     auto_place_tick(host);
     if tick_no % 10 == 0 {
         sync_preview_tick(host);
     }
-    scan_placed_tick(host);
     if tick_no % 10 == 0 {
         refresh_local_panel(host);
     }
     verify_tick(host);
     client_save_tick(host);
+    poll_native_import(host);
     let retry = lock(&FILES).is_none() && tick_no % 100 == 0;
     if WANT_LIST.swap(false, Ordering::Relaxed) || retry {
         let listed = list_files(host);
@@ -2888,10 +2928,9 @@ pub fn tick(host: &mut dyn ClientHost) {
     lock(&VANILLA_PENDING).clear();
     *lock(&AUTO_PENDING) = Vec::new();
     *lock(&VERIFY) = None;
-    // 在文件列表选中蓝图后：解析完立刻进入灵魂出窍，方便飞着对准落点
-    if SPIRIT_AFTER_LOAD.swap(false, Ordering::Relaxed) && !start_spirit(host) {
-        set_screen(Screen::Placement);
-    }
+    // Preserve normal movement and sprint after loading. The old placement
+    // menu and automatic freecam are intentionally no longer entered.
+    SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
 }
 
 // ── 落点 ──────────────────────────────────────────────────────────────
@@ -3900,6 +3939,11 @@ pub fn register_layer(event: &mut RegisterGuiLayersEvent<'_>) {
 /// 蓝图菜单仍然保留（在菜单里按 F1 就能只把碍事的屏幕按键藏起来）。
 pub fn gui_render_post(host: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) {
     let ui = lock(&UI).clone().unwrap_or_default();
+    // A fake HUD screen must not intercept the real world map, inventory,
+    // native picker or another mod's screen.
+    if host.mod_screen().is_some()||host.observed_screen_id().is_some()||!host.playing(){
+        clear_overlay_input();return
+    }
     // 视图缓存与准星虚影每 tick 都要刷新，不能因为 F1 隐藏 HUD 或打开背包就停止更新，
     // 否则自动放置会拿着过期的视线乱放。
     update_view_cache(host);
@@ -4446,7 +4490,7 @@ fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext) {
             &[
                 "当前为「手动搭建」模式：不会自动放置方块。",
                 "选好投影后，照着世界里的彩色虚影自己搭即可。",
-                "需要挪位置时，打开「原理图放置列表」微调落点。",
+                "需要挪位置时，使用「准星重新定位」。",
             ],
             &mut hits,
         ),
@@ -4458,7 +4502,7 @@ fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext) {
             &[
                 "手动搭建模式不需要区域选区。",
                 "投影虚影只是客户端预览，不会改动世界。",
-                "请直接按虚影位置放置方块；落点可在「原理图放置列表」里调整。",
+                "请直接按虚影位置放置方块；落点可用「准星重新定位」。",
             ],
             &mut hits,
         ),
@@ -4469,7 +4513,7 @@ fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext) {
             "选区浏览器",
             &[
                 "手动搭建模式不保存选区。",
-                "如需整体移动投影，请到「原理图放置列表」用身前/居中/准星和 X/Y/Z 微调。",
+                "如需整体移动投影，请先对准落点，再点「准星重新定位」。",
             ],
             &mut hits,
         ),
@@ -4665,7 +4709,6 @@ fn draw_main(_host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, hei
     let main=[
         (Target::Main(MainBtn::Load),"加载原理图"),
         (Target::Main(MainBtn::Loaded),"已加载蓝图"),
-        (Target::Main(MainBtn::PlacementConfig),"原理图放置"),
         (Target::Main(MainBtn::Materials),"材料清单"),
         (Target::Main(MainBtn::Verifier),"原理图校验器"),
         (Target::Main(MainBtn::RegionEditor),"区域选择编辑"),
@@ -4676,7 +4719,7 @@ fn draw_main(_host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, hei
         (Target::Main(MainBtn::Layer),"渲染层"),
     ];
     let extended=[
-        (Target::Main(MainBtn::PlaceList),"灵魂出窍调位置"),
+        (Target::Main(MainBtn::PlaceList),"准星重新定位"),
         (Target::Main(MainBtn::SaveWorld),"保存当前建筑"),
         (Target::Main(MainBtn::UnloadBlueprint),"卸载蓝图"),
         (Target::Main(MainBtn::Auto),"自动放置"),
@@ -5198,7 +5241,7 @@ fn draw_auto(draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits:
     }
     text_line(
         draw,
-        "位置微调已移到主菜单的「调整位置 / 原理图放置列表」；这里只控制范围与自动放置开关。",
+        "简易放置与渲染范围关联；一键搭建不受当前渲染层限制。",
         0xFFFFC080,
         x,
         col_w,
@@ -5386,6 +5429,7 @@ fn draw_files(draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits
             (Target::Page(-1), "‹ 上一页".to_string()),
             (Target::Page(1), "下一页 ›".to_string()),
             (Target::Refresh, "刷新列表".to_string()),
+            (Target::ImportNative, "系统导入".to_string()),
         ],
         hits,
     );
@@ -5696,7 +5740,7 @@ fn draw_manager(draw: &mut dyn DrawContext, width: f32, height: f32, _ui: &Ui, h
         &[
             (Target::Main(MainBtn::Load), "加载原理图".to_string()),
             (Target::Unload, "卸载当前投影".to_string()),
-            (Target::Main(MainBtn::PlaceList), "调整位置（灵魂出窍）".to_string()),
+            (Target::Main(MainBtn::PlaceList), "准星重新定位".to_string()),
         ],
         hits,
     );
@@ -5862,7 +5906,11 @@ fn scroll_materials(screen: Screen, hide_full: bool, delta: i32) {
     *scroll = next as usize;
 }
 
+fn clear_overlay_input(){
+    *lock(&RECT)=[0.0;4];lock(&HITS).clear();*lock(&PRESS)=None;*lock(&TAB_DRAG)=None;*lock(&DRAG)=None;
+}
 pub fn touch(host: &mut dyn ClientHost, event: &mut TouchInputEvent) -> Flow {
+    if host.mod_screen().is_some()||host.observed_screen_id().is_some()||!host.playing(){clear_overlay_input();return Flow::Continue}
     let [mut width, mut height] = *lock(&SCREEN);
     if width <= 0.0 || height <= 0.0 {
         width = event.surface[0] as f32;
@@ -5907,7 +5955,7 @@ pub fn touch(host: &mut dyn ClientHost, event: &mut TouchInputEvent) -> Flow {
                 if let Some(drag) = drag {
                     if drag.moved {
                         LAYOUT_DIRTY.store(true, Ordering::Relaxed);
-                    } else if hit_target(px, py) == Some(Target::Tab) {
+                    } else if event.phase==2 && hit_target(px, py) == Some(Target::Tab) {
                         act(host, Target::Tab);
                     }
                 }
@@ -6012,31 +6060,27 @@ pub fn touch(host: &mut dyn ClientHost, event: &mut TouchInputEvent) -> Flow {
             }
         }
         1 => {
-            if open || inside(rect, px, py) {
+            if open || lock(&PRESS).is_some_and(|(id,_)|id==event.id) {
                 Flow::Cancel
             } else {
                 Flow::Continue
             }
         }
         2 | 3 => {
-            let pressed = lock(&PRESS).take();
-            let Some((id, target)) = pressed else {
-                return if open || inside(rect, px, py) {
-                    Flow::Cancel
-                } else {
-                    Flow::Continue
-                };
+            let pressed={
+                let mut g=lock(&PRESS);
+                if g.is_some_and(|(id,_)|id==event.id){g.take()}else{None}
             };
-            if id != event.id {
-                return Flow::Cancel;
-            }
-            if hit_target(px, py) == Some(target) {
+            let Some((_, target)) = pressed else {
+                return if open { Flow::Cancel } else { Flow::Continue };
+            };
+            if event.phase==2 && hit_target(px, py) == Some(target) {
                 act(host, target);
             }
             Flow::Cancel
         }
         _ => {
-            if open || inside(rect, px, py) {
+            if open || lock(&PRESS).is_some_and(|(id,_)|id==event.id) {
                 Flow::Cancel
             } else {
                 Flow::Continue
@@ -6145,6 +6189,10 @@ fn act(host: &mut dyn ClientHost, target: Target) {
             WANT_LIST.store(true, Ordering::Relaxed);
             set_status("已刷新投影文件列表", false);
         }
+        Target::ImportNative=>{
+            IMPORT_REQUEST.store(true,Ordering::Relaxed);
+            set_status("准备打开系统文件选择器…",false);
+        }
         Target::Unload => {
             clear_local_blueprint();
             *lock(&SPIRIT) = None;
@@ -6161,8 +6209,8 @@ fn act(host: &mut dyn ClientHost, target: Target) {
             if let Some(ui) = lock(&UI).as_mut() {
                 ui.pick = index;
             }
-            // 选中蓝图：解析完成后自动进入灵魂出窍模式调整位置
-            SPIRIT_AFTER_LOAD.store(true, Ordering::Relaxed);
+            // Loading never starts a movement-capturing free camera.
+            SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
             request_load(name.clone());
             // 手动搭建：只加载本地虚影，不调用服务端自动搭建；选中后直接回到世界
             set_screen(Screen::Closed);
@@ -6255,7 +6303,6 @@ fn act(host: &mut dyn ClientHost, target: Target) {
             }
         }
         Target::QuickBuild => {
-            if lock(&UI).as_ref().is_some_and(|u|u.layer_mode!=LayerMode::All){set_status("一键搭建生成整栋，请先选择整栋范围。",true);return;}
             let Some(model) = lock(&MODEL).clone() else {
                 set_status("先加载蓝图，再点一键搭建", true);
                 return;
@@ -6285,7 +6332,6 @@ fn act(host: &mut dyn ClientHost, target: Target) {
             }
         }
         Target::ChestBuild => {
-            if lock(&UI).as_ref().is_some_and(|u|u.layer_mode!=LayerMode::All){set_status("箱子搭建生成整栋，请先选择整栋范围。",true);return;}
             let Some(model) = lock(&MODEL).clone() else {
                 set_status("先加载或保存一个蓝图，再点扫描箱子一键搭建", true);
                 return;
@@ -6537,18 +6583,10 @@ fn act(host: &mut dyn ClientHost, target: Target) {
             if let Some(ui)=lock(&UI).as_mut(){ui.main_page=page.min(1);}
         }
         Target::Main(button) => match button {
-            MainBtn::PlacementConfig => {
-                if lock(&MODEL).is_none(){set_status("先加载蓝图，再配置放置",true);}
-                else{set_screen(Screen::Placement);}
-            }
-
             MainBtn::PlaceList => {
-                if lock(&MODEL).is_none() {
-                    set_status("先加载蓝图，再调整位置", true);
-                } else if !start_spirit(host) && lock(&MODEL).is_some() {
-                    // 服务端没有本模组（无法切旁观）：退回旧版坐标微调面板
-                    set_screen(Screen::Placement);
-                }
+                // Direct positioning only; no old placement menu or movement hook.
+                if lock(&MODEL).is_none(){set_status("先加载蓝图，再调整位置",true);}
+                else {act(host,Target::Button(Btn::Aim));set_screen(Screen::Closed);}
             }
             MainBtn::Loaded => set_screen(Screen::Manager),
             MainBtn::Load => {
@@ -6624,13 +6662,7 @@ fn act(host: &mut dyn ClientHost, target: Target) {
             MainBtn::Config => set_screen(Screen::Config),
             MainBtn::Manager => set_screen(Screen::Manager),
             MainBtn::Tasks => set_screen(Screen::Tasks),
-            MainBtn::ToolMode => {
-                if lock(&MODEL).is_none() {
-                    set_status("先加载蓝图，再调整位置", true);
-                } else if !start_spirit(host) && lock(&MODEL).is_some() {
-                    set_screen(Screen::Placement);
-                }
-            }
+            MainBtn::ToolMode => act(host,Target::Main(MainBtn::PlaceList)),
         },
         Target::Button(button) => match button {
             Btn::Toggle => {

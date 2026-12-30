@@ -1850,6 +1850,25 @@ fn apply_overrides(
     })
 }
 
+/// Clip the real occupied layer span to the current dimension. The saved
+/// origin is never moved when continuing a partially built schematic.
+fn build_height(origin:i32,first:usize,last:usize,min_y:i32,height:i32,allow_shift:bool)->Option<(i32,usize,usize)>{
+    if height<=0||first>last{return None}
+    let low=i64::from(min_y);let high=low+i64::from(height)-1;
+    let first=i64::try_from(first).ok()?;let last=i64::try_from(last).ok()?;
+    let mut y=i64::from(origin);
+    if allow_shift&&y.checked_add(last)?>high{y=high.checked_sub(last)?;}
+    let a=first.max(low.checked_sub(y)?);let b=last.min(high.checked_sub(y)?);
+    if a>b||a<0{return None}
+    Some((i32::try_from(y).ok()?,usize::try_from(a).ok()?,usize::try_from(b).ok()?))
+}
+#[test]fn one_click_preserves_partly_built_origin_and_clips_only_world_height(){
+    assert_eq!(build_height(310,0,19,-64,384,false),Some((310,0,9)));
+    assert_eq!(build_height(-70,0,19,-64,384,false),Some((-70,6,19)));
+    assert_eq!(build_height(330,0,19,-64,384,false),None);
+    assert_eq!(build_height(310,0,19,-64,384,true),Some((300,0,19)));
+    assert_eq!(build_height(64,0,19,-64,384,false),Some((64,0,19)));
+}
 fn start_build(
     host: &mut dyn ServerHost,
     state: &Mutex<State>,
@@ -1907,7 +1926,7 @@ fn start_build(
     let resume = {
         let mut guard = state.lock().unwrap();
         match guard.job.as_mut() {
-            Some(job) if job.waiting => {
+            Some(job) if job.waiting&&job.owner==uuid&&job.plan.source==plan.source&&fixed_origin.is_none_or(|o|o==job.origin) => {
                 job.waiting = false;
                 job.stall = 0;
                 job.wait_ticks = 0;
@@ -1918,12 +1937,9 @@ fn start_build(
                     .and_then(|player| player.is_creative(host))
                     .unwrap_or(false);
                 Some((
-                    job.consume,
                     job.owner,
                     job.placed,
                     job.total,
-                    job.plan.clone(),
-                    job.left.clone(),
                 ))
             }
             Some(_) => {
@@ -1934,31 +1950,11 @@ fn start_build(
         }
     };
 
-    if let Some((consume, owner, placed, total, job_plan, left)) = resume {
-        if consume {
-            let (chests, dimension) = {
-                let guard = state.lock().unwrap();
-                (
-                    guard.chests_of(owner),
-                    guard
-                        .job
-                        .as_ref()
-                        .map(|job| job.dimension.clone())
-                        .unwrap_or_else(|| host.dimension().to_string()),
-                )
-            };
-            let have = available_counts(host, owner, &dimension, &chests, &job_plan);
-            if let Some(report) = shortage_report(&job_plan, &left, &have) {
-                if let Some(job) = state.lock().unwrap().job.as_mut() {
-                    job.waiting = true;
-                }
-                return report;
-            }
-        }
-        if let Some(player) = host.player(owner) {
-            hud::hide(host, player);
-        }
-        return format!("继续搭建：{placed} / {total} 格");
+    // Resume against live world cells and materials. A cached aggregate
+    // can be stale after the player manually finished another portion.
+    if let Some((owner,placed,total))=resume{
+        if let Some(player)=host.player(owner){hud::hide(host,player);}
+        return format!("继续搭建：{placed} / {total} 格（按实际方块状态和材料继续）");
     }
 
     let _ = slow;
@@ -1998,34 +1994,14 @@ fn start_build(
     if let Some(level) = host.level(&dimension)
         && let Some((min_y, height)) = level.height(host)
     {
-        let max_y = min_y + height - 1;
-        let last = plan.last_layer as i32;
-        let top = origin[1] + last;
-        if top > max_y {
-            let shift = top - max_y;
-            origin[1] -= shift;
-            height_notice = format!("；投影顶部超出世界高度，已自动下移 {shift} 格");
-        }
-        let min_layer = (min_y - origin[1]).max(0) as usize;
-        let max_layer = (max_y - origin[1]).min(i32::MAX) as usize;
-        let clipped_first = min_layer.max(plan.first_layer);
-        let clipped_last = max_layer.min(plan.last_layer);
-        if clipped_first > clipped_last {
-            return format!(
-                "投影实际占用层与当前世界高度（y {}~{}）没有交集，放不下",
-                min_y, max_y
-            );
-        }
-        layer_first = clipped_first;
-        layer_last = clipped_last;
-        let dropped = (clipped_first - plan.first_layer)
-            + (plan.last_layer - clipped_last);
-        if dropped > 0 {
-            height_notice.push_str(&format!(
-                "；当前世界高度只有 y {}~{}，已裁剪超出范围的 {} 层",
-                min_y, max_y, dropped
-            ));
-        }
+        let Some((y,first,last))=build_height(origin[1],plan.first_layer,plan.last_layer,min_y,height,fixed_origin.is_none())else{
+            return format!("投影实际占用层与当前世界高度（y {}~{}）没有交集，请重新定位",min_y,i64::from(min_y)+i64::from(height)-1);
+        };
+        if y!=origin[1] {height_notice=format!("；已自动调整初始落点 Y 至 {y}");}
+        origin[1]=y;
+        layer_first=first;layer_last=last;
+        let dropped=(first-plan.first_layer)+(plan.last_layer-last);
+        if dropped>0{height_notice.push_str(&format!("；保留原落点，跳过世界高度之外的 {dropped} 层"));}
     }
 
     if let Some(only) = only_layer {
@@ -2049,20 +2025,9 @@ fn start_build(
         needed_between_layers(&plan, layer_first, layer_last)
     };
 
-    // 生存模式：材料不齐直接拒绝，绝不铺半成品
-    if consume {
-        let chests = state.lock().unwrap().chests_of(uuid);
-        let have = available_counts(host, uuid, &dimension, &chests, &plan);
-        if let Some(report) = shortage_report(&plan, &required, &have) {
-            state.lock().unwrap().panel_owners.insert(uuid);
-            let panel = panel_state(host, state, uuid);
-            if let Some(player) = host.player(uuid) {
-                hud::send(host, player, &panel);
-            }
-            return report;
-        }
-    }
-
+    // The job itself inspects each loaded cell and consumes only actual
+    // missing materials. An upper-bound material estimate for large
+    // schematics must never reject continuing a half-built structure.
     let layers = layer_last.saturating_sub(layer_first) + 1;
 
     let plan_left: HashMap<ItemKey, u64> =
@@ -2125,7 +2090,7 @@ fn start_build(
     // 立刻推一次 0% 面板，创造模式一两秒铺完时也能看到进度
     push_panel(host, state, uuid);
     if consume {
-        format!("开始搭建（消耗背包材料）：{} 格 / {} 层{}", total, layers, height_notice)
+        format!("开始搭建（跳过已完成方块，材料不足时暂停）：{} 格 / {} 层{}", total, layers, height_notice)
     } else {
         format!("开始搭建（创造模式，直接生成）：{} 格 / {} 层{}", total, layers, height_notice)
     }
@@ -4253,6 +4218,8 @@ impl Hooks for LitematicBuilder {
     }
 
     fn touch_input(&self, host: &mut dyn ClientHost, event: &mut TouchInputEvent) -> Flow {
+        // Leave native world-map/inventory/file-picker touches to their owner.
+        if host.mod_screen().is_some()||host.observed_screen_id().is_some()||!host.playing(){return Flow::Continue}
         // 客户端投影面板优先，其次才是服务端推来的材料清单
         match client::touch(host, event) {
             Flow::Continue => hud::touch(event),
@@ -4260,25 +4227,18 @@ impl Hooks for LitematicBuilder {
         }
     }
 
-    fn mouse_scrolling(&self, _: &mut dyn ClientHost, event: &mut MouseScrollingEvent) -> Flow {
+    fn mouse_scrolling(&self, host: &mut dyn ClientHost, event: &mut MouseScrollingEvent) -> Flow {
+        if host.mod_screen().is_some()||host.observed_screen_id().is_some()||!host.playing(){return Flow::Continue}
         match client::wheel(event) {
             Flow::Continue => hud::wheel(event),
             handled => handled,
         }
     }
 
-    fn movement_input(&self, host: &dyn ClientHost, event: &mut mod_api::MovementInputEvent) {
-        client::movement_input(host, event);
-    }
-
-    fn camera_pose(&self, host: &dyn ClientHost, event: &mut mod_api::CameraPoseEvent<'_>) {
-        client::camera_pose(host, event);
-    }
-
-    fn camera_type_cycle(&self, host: &mut dyn ClientHost, event: &mut mod_api::CameraTypeCycleEvent<'_>) {
-        client::camera_type_cycle(host, event);
-    }
-
+    // Do not subscribe a movement-input hook. Current NCLR treats a
+    // subscribed listener's false sprint value as explicit suppression,
+    // even if that listener makes no edits. This breaks vanilla double-tap
+    // and latched sprint outside the old free-camera placement mode.
     fn interaction_key_mapping_triggered(
         &self,
         host: &mut dyn ClientHost,
@@ -5063,7 +5023,7 @@ impl Hooks for LitematicBuilder {
             };
             match host.edit_blocks(&dimension, &edit) {
                 Ok(written) => {
-                    if !consume || written as usize >= solid_todo_count {
+                    if written as usize >= solid_todo_count {
                         // 创造模式整批信任宿主已同步写入（已检查区块加载与高度）
                         // 同状态方块不计入 written，不能再逐格回读拖慢整批
                         for &index in &todo {
@@ -5132,7 +5092,11 @@ impl Hooks for LitematicBuilder {
                 let run = plan.layers[work.layer][work.run];
                 let raw_block = plan.raw.get(run.block as usize).map(String::as_str).unwrap_or("");
                 if is_fluid_state(raw_block) {
-                    applied[index] = true;
+                    let pos=[i32::from(run.x)+work.off as i32+origin[0],work.layer as i32+origin[1],i32::from(run.z)+origin[2]];
+                    let base=raw_block.split('[').next().unwrap_or(raw_block).trim();
+                    let source=if base.ends_with("lava"){"minecraft:lava[level=0]"}else{"minecraft:water[level=0]"};
+                    let expected=host.block_state_id(source);
+                    applied[index]=expected.is_some()&&level.block_state(host,pos)==expected;
                 }
             }
         }
@@ -5209,7 +5173,7 @@ impl Hooks for LitematicBuilder {
                     if let Some(Some(item)) = plan_ref.items.get(run.block as usize).copied()
                         && let Some(left) = job.left.get_mut(&item)
                     {
-                        *left = left.saturating_sub(1);
+                        *left = left.saturating_sub(u64::from(costs[index]));
                     }
                 }
             }
