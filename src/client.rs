@@ -1695,7 +1695,37 @@ fn ghost_model_candidate(state: &str) -> Option<String> {
     Some(base.to_string())
 }
 
+// All four vanilla rails have explicit simple state models. Waterlogging
+// is not part of the rail geometry, and property order is immaterial.
+fn rail_model_key(state:&str)->Option<String>{
+    let base=state.split('[').next()?.strip_prefix("minecraft:")?;
+    if !matches!(base,"rail"|"powered_rail"|"detector_rail"|"activator_rail"){return None}
+    let shape=state_prop(state,"shape").unwrap_or("north_south");
+    let straight=matches!(shape,"north_south"|"east_west"|"ascending_north"|"ascending_east"|"ascending_south"|"ascending_west");
+    let curve=base=="rail"&&matches!(shape,"north_east"|"north_west"|"south_east"|"south_west");
+    if !straight&&!curve{return None}
+    let powered=base!="rail"&&state_prop(state,"powered")==Some("true");
+    Some(format!("railstate_{base}_{}_{shape}",u8::from(powered)))
+}
+fn rail_matrix(key:&str)->Option<[f32;12]>{
+    let (_,shape)=key.strip_prefix("railstate_")?.split_once("_0_").or_else(||key.strip_prefix("railstate_")?.split_once("_1_"))?;
+    // Vanilla blockstate y rotations, clockwise about the block center.
+    let rot=match shape{"north_south"|"ascending_north"|"ascending_south"|"south_east"=>0,"east_west"|"ascending_east"|"ascending_west"|"south_west"=>1,"north_west"=>2,"north_east"=>3,_=>return None};
+    let (x,z)=match rot{
+        0=>([1.,0.,0.],[0.,1.,0.]),
+        1=>([0.,-1.,1.],[1.,0.,0.]),
+        2=>([-1.,0.,1.],[0.,-1.,1.]),
+        _=>([0.,1.,0.],[-1.,0.,1.])
+    };
+    // The plane spans one full horizontal block and rises exactly one
+    // block, not a rotated 16x16 plane accidentally lifted into the air.
+    // Keep a small consistent offset from real rails, no horizontal shrink.
+    let (slope,offset)=match shape{"ascending_north"|"ascending_east"=>(-1.,1.),"ascending_south"|"ascending_west"=>(1.,0.),_=>(0.,0.)};
+    Some([x[0],0.,x[1],x[2],0.,1.,slope,offset+0.015,z[0],0.,z[1],z[2]])
+}
 fn ghost_model_index(state: &str) -> Option<u16> {
+    if let Some(key)=rail_model_key(state){return crate::ghost_models::GHOST_MODEL_KEYS.iter().position(|k|*k==key).map(|i|i as u16)}
+
     // 优先使用按完整状态生成的“原版精确模型”（形状和贴图都与原版一致）
     if let Ok(pos) = crate::ghost_exact::GHOST_EXACT.binary_search_by(|(s, _)| s.cmp(&state)) {
         let key = crate::ghost_exact::GHOST_EXACT[pos].1;
@@ -3381,7 +3411,11 @@ fn ghost_tint_for_model(index: u16, normal: u32) -> u32 {
     }
 }
 
-fn ghost_instance(at: [f64; 3], tint: u32) -> ModelInstance {
+fn ghost_instance(at: [f64; 3], tint: u32, index:u16) -> ModelInstance {
+    if let Some(matrix)=crate::ghost_models::GHOST_MODEL_KEYS.get(index as usize).and_then(|key|rail_matrix(key)){
+        return ModelInstance::new(at,matrix,tint,LightCoords::FULL_BRIGHT,Overlay::NONE)
+    }
+
     let s = GHOST_SHRINK;
     let t = 0.5 * (1.0 - s);
     ModelInstance::new(
@@ -3657,7 +3691,7 @@ pub fn submit(host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) 
                         origin[1] as f64 + f64::from(y),
                         origin[2] as f64 + f64::from(z),
                     ];
-                    instances.push(ghost_instance(at, ghost_tint_for_model(*index, tint)));
+                    instances.push(ghost_instance(at, ghost_tint_for_model(*index, tint),*index));
                 }
                 if !instances.is_empty() {
                     let _ = event.draw.draw_model_instances(model_ref, &instances);
@@ -7270,4 +7304,18 @@ fn manual_placement_restriction_respects_real_subregions_and_layer(){
  assert!(slab_merges("minecraft:stone_slab[type=bottom,waterlogged=false]",true,[0,1,0],0.5));
  assert!(!slab_merges("minecraft:stone_slab[type=bottom,waterlogged=false]",true,[0,-1,0],0.0));
  assert!(!slab_merges("minecraft:stone_slab[type=double,waterlogged=false]",true,[0,1,0],1.0));
+}
+
+#[test]fn rail_models_all_shapes_join_at_exact_block_edges(){
+    let pos=|m:[f32;12],x:f32,z:f32|[m[0]*x+m[2]*z+m[3],m[4]*x+m[5]/16.+m[6]*z+m[7],m[8]*x+m[10]*z+m[11]];
+    for base in ["rail","powered_rail","detector_rail","activator_rail"]{for powered in if base=="rail"{vec![false]}else{vec![false,true]}{
+        for shape in ["north_south","east_west","ascending_north","ascending_east","ascending_south","ascending_west","south_east","south_west","north_east","north_west"]{
+            if base!="rail"&&matches!(shape,"south_east"|"south_west"|"north_east"|"north_west"){continue}
+            let state=format!("minecraft:{base}[waterlogged=false,shape={shape},powered={powered}]");
+            let i=ghost_model_index(&state).unwrap();let key=crate::ghost_models::GHOST_MODEL_KEYS[i as usize];assert_eq!(rail_model_key(&state).unwrap(),key);
+            let m=rail_matrix(key).unwrap();let vertices=[pos(m,0.,0.),pos(m,0.,1.),pos(m,1.,0.),pos(m,1.,1.)];
+            let lo=1./16.+0.015;let rise=shape.starts_with("ascending_");
+            for [x,y,z] in vertices{assert!((0.0..=1.0).contains(&x)&&(0.0..=1.0).contains(&z));let expected=match shape{"ascending_north"=>lo+1.-z,"ascending_south"=>lo+z,"ascending_east"=>lo+x,"ascending_west"=>lo+1.-x,_=>lo};assert!((y-expected).abs()<1e-5,"{shape} {y} {expected}");assert!(y<=lo+if rise{1.01}else{0.01});}
+        }
+    }}
 }

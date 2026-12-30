@@ -900,6 +900,20 @@ fn xform_angle(r: i32, rot: u8, mirror: bool) -> i32 {
     a
 }
 /// 变换单个方块状态串里的朝向类属性（facing/axis/hinge/shape/rotation/orientation）。
+fn transform_rail_shape(val:&str,rot:u8,mirror:bool)->String{
+    let dir=|v:&str|dir_vec(v).and_then(|(x,z)|{let (x,z)=xform_vec(x,z,rot,mirror);vec_dir(x,z)});
+    if let Some(up)=val.strip_prefix("ascending_"){return dir(up).map(|d|format!("ascending_{d}")).unwrap_or_else(||val.into())}
+    let Some((a,b))=val.split_once('_')else{return val.into()};
+    let (Some(a),Some(b))=(dir(a),dir(b))else{return val.into()};
+    match (a,b){
+        ("north","south")|("south","north")=>"north_south",
+        ("east","west")|("west","east")=>"east_west",
+        ("south","east")|("east","south")=>"south_east",
+        ("south","west")|("west","south")=>"south_west",
+        ("north","west")|("west","north")=>"north_west",
+        ("north","east")|("east","north")=>"north_east",_=>val
+    }.into()
+}
 pub fn transform_state(state: &str, rot: u8, mirror: bool) -> String {
     if rot & 3 == 0 && !mirror {
         return state.to_string();
@@ -923,6 +937,7 @@ pub fn transform_state(state: &str, rot: u8, mirror: bool) -> String {
                 if nx != 0 { "x".to_string() } else { "z".to_string() }
             }
             "hinge" if mirror => if val == "left" { "right".to_string() } else if val == "right" { "left".to_string() } else { val.to_string() },
+            "shape" if matches!(head,"minecraft:rail"|"minecraft:powered_rail"|"minecraft:detector_rail"|"minecraft:activator_rail") => transform_rail_shape(val,rot,mirror),
             "shape" if mirror => match val {
                 "inner_left" => "inner_right".to_string(),
                 "inner_right" => "inner_left".to_string(),
@@ -1047,4 +1062,12 @@ fn rectangular_rotation_keeps_far_cells_and_each_region_bounds(){
     assert_eq!(region_bounds([10,4,12],[-3,2,1]),Some(([8,4,12],[3,2,1])));
     assert!(region_bounds([0,0,0],[i32::MIN,1,1]).is_none());
     assert!(region_bounds([i32::MAX,0,0],[1,1,1]).is_none());
+}
+
+#[test]fn rotating_and_mirroring_rails_preserves_connections(){
+ assert_eq!(transform_state("minecraft:rail[shape=north_south]",1,false),"minecraft:rail[shape=east_west]");
+ assert_eq!(transform_state("minecraft:powered_rail[powered=true,shape=ascending_north]",1,false),"minecraft:powered_rail[powered=true,shape=ascending_east]");
+ assert_eq!(transform_state("minecraft:rail[shape=south_east]",0,true),"minecraft:rail[shape=south_west]");
+ assert_eq!(transform_state("minecraft:rail[shape=north_west]",1,false),"minecraft:rail[shape=north_east]");
+ for shape in ["north_south","east_west","ascending_north","ascending_east","ascending_south","ascending_west","south_east","south_west","north_east","north_west"]{let state=format!("minecraft:rail[shape={shape}]");let mut rotated=state.clone();for _ in 0..4{rotated=transform_state(&rotated,1,false);}assert_eq!(state,rotated);assert_eq!(state,transform_state(&transform_state(&state,0,true),0,true));}
 }

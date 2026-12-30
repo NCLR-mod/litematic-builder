@@ -1,7 +1,7 @@
 id = "litematic_builder"
 name = "投影搭建器"
-version = "0.27.69"
-description = "0.27.69：移除右侧常驻材料HUD，保留主菜单材料清单、原生导入及搭建逻辑。"
+version = "0.27.70"
+description = "0.27.70：按原版铁轨状态生成直线、曲线和坡轨；修复方向、连接及重叠闪烁。"
 
 
 authors = ["NCLR community"]
@@ -11,5 +11,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 256
 
 [wasm]
-sha512 = "de9b29caa9c79ead834159ac276de2031782762bd9250e995a08d546fc0fd7555fb3af4fba3d50a27bcdebb051392f493a7829108dac2f86aabd3a6c5812d5a3"
+sha512 = "48d6ea69559242f8354f63bf9446c9fbf3a79dced0b849cab51d67a2b6a16f84e9430a15d7d47a847e30d6b784f41734d0ad35995e908cc3e26ee51fc48c2bd6"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
