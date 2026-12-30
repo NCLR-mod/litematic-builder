@@ -311,7 +311,7 @@ struct PreviewSelect {
     origin: [i32; 3],
     layer: RenderSlice,
     cam_cell: [i32; 3],
-    groups: Vec<(u16, Vec<(u16, u16, u16)>)>,
+    groups: Vec<(u16, Vec<(u16, u16, u16,u8)>)>,
     shown: usize,
     available: u64,
     complete: bool,
@@ -1723,8 +1723,41 @@ fn rail_matrix(key:&str)->Option<[f32;12]>{
     let (slope,offset)=match shape{"ascending_north"|"ascending_east"=>(-1.,1.),"ascending_south"|"ascending_west"=>(1.,0.),_=>(0.,0.)};
     Some([x[0],0.,x[1],x[2],0.,1.,slope,offset+0.015,z[0],0.,z[1],z[2]])
 }
+fn redstone_model_key(state:&str)->Option<String>{
+ let base=state.split('[').next()?;
+ match base{
+  "minecraft:lever"=>{
+   let face=state_prop(state,"face").unwrap_or("floor");let facing=state_prop(state,"facing").unwrap_or("north");
+   if !matches!(face,"floor"|"wall"|"ceiling")||!matches!(facing,"north"|"east"|"south"|"west"){return None}
+   Some(format!("leverstate_{face}_{facing}_{}",u8::from(state_prop(state,"powered")==Some("true"))))
+  }
+  "minecraft:redstone_wire"=>{let mut key="wirestate_".to_owned();for d in ["north","east","south","west"]{
+   key.push(match state_prop(state,d).unwrap_or("none"){"none"=>'0',"side"=>'1',"up"=>'2',_=>return None});
+  }Some(key)}
+  _=>None
+ }
+}
+fn lever_matrix(key:&str)->Option<[f32;12]>{
+ let mut parts=key.strip_prefix("leverstate_")?.split('_');let face=parts.next()?;let facing=parts.next()?;
+ let direction=match facing{"north"=>0,"east"=>1,"south"=>2,"west"=>3,_=>return None};
+ let (rx,ry)=match face{"floor"=>(0,direction),"wall"=>(1,direction),"ceiling"=>(2,(direction+2)%4),_=>return None};
+ // Vanilla blockstate X then Y rotations around the block centre;
+ // both lever base and handle undergo the entire transform together.
+ let rotate=|mut p:[f32;3]|{for _ in 0..rx{p=[p[0],p[2],1.-p[1]];}for _ in 0..ry{p=[1.-p[2],p[1],p[0]];}p};
+ let t=rotate([0.,0.,0.]);let x=rotate([1.,0.,0.]);let y=rotate([0.,1.,0.]);let z=rotate([0.,0.,1.]);
+ let sc=GHOST_SHRINK;let inset=0.5*(1.-sc);
+ Some([(x[0]-t[0])*sc,(y[0]-t[0])*sc,(z[0]-t[0])*sc,t[0]*sc+inset,
+       (x[1]-t[1])*sc,(y[1]-t[1])*sc,(z[1]-t[1])*sc,t[1]*sc+inset,
+       (x[2]-t[2])*sc,(y[2]-t[2])*sc,(z[2]-t[2])*sc,t[2]*sc+inset])
+}
+fn wire_power(state:&str)->u8{if state.split('[').next()!=Some("minecraft:redstone_wire"){return 255}state_prop(state,"power").and_then(|v|v.parse::<u8>().ok()).unwrap_or(0).min(15)}
+fn wire_tint(power:u8,normal:u32)->u32{
+ if power>15{return normal}
+ let f=f32::from(power)/15.;let r=if power==0{0.3}else{f*0.6+0.4};let g=(f*f*0.7-0.5).clamp(0.,1.);let b=(f*f*0.6-0.7).clamp(0.,1.);
+ (normal&0xff000000)|((r*255.)as u32)<<16|((g*255.)as u32)<<8|(b*255.)as u32
+}
 fn ghost_model_index(state: &str) -> Option<u16> {
-    if let Some(key)=rail_model_key(state){return crate::ghost_models::GHOST_MODEL_KEYS.iter().position(|k|*k==key).map(|i|i as u16)}
+    if let Some(key)=rail_model_key(state).or_else(||redstone_model_key(state)){return crate::ghost_models::GHOST_MODEL_KEYS.iter().position(|k|*k==key).map(|i|i as u16)}
 
     // 优先使用按完整状态生成的“原版精确模型”（形状和贴图都与原版一致）
     if let Ok(pos) = crate::ghost_exact::GHOST_EXACT.binary_search_by(|(s, _)| s.cmp(&state)) {
@@ -3412,7 +3445,7 @@ fn ghost_tint_for_model(index: u16, normal: u32) -> u32 {
 }
 
 fn ghost_instance(at: [f64; 3], tint: u32, index:u16) -> ModelInstance {
-    if let Some(matrix)=crate::ghost_models::GHOST_MODEL_KEYS.get(index as usize).and_then(|key|rail_matrix(key)){
+    if let Some(matrix)=crate::ghost_models::GHOST_MODEL_KEYS.get(index as usize).and_then(|key|rail_matrix(key).or_else(||lever_matrix(key))){
         return ModelInstance::new(at,matrix,tint,LightCoords::FULL_BRIGHT,Overlay::NONE)
     }
 
@@ -3509,7 +3542,7 @@ fn compute_preview_selection(
     if !complete {
         runs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     }
-    let mut grouped: BTreeMap<u16, Vec<(u16, u16, u16)>> = BTreeMap::new();
+    let mut grouped: BTreeMap<u16, Vec<(u16, u16, u16,u8)>> = BTreeMap::new();
     let mut shown = 0usize;
     'outer: for (_, yi, ri) in runs {
         let yi = yi as usize;
@@ -3521,6 +3554,7 @@ fn compute_preview_selection(
             continue;
         };
         let bucket = grouped.entry(index).or_default();
+        let power=model.palette.get(run.block as usize).map_or(255,|state|wire_power(state));
         let Some((lo,hi))=layer.allowed_run(run.x,yi,run.z,run.len) else {continue};
         let len=hi-lo;
         let cam_dx = (camera[0] - (origin[0] as f64 + f64::from(run.x))).floor() as i32;
@@ -3548,7 +3582,7 @@ fn compute_preview_selection(
             take_left = !take_left;
             let Some(dx) = dx else { break };
             emitted += 1;
-            bucket.push((run.x + dx as u16, yi as u16, run.z));
+            bucket.push((run.x + dx as u16, yi as u16, run.z,power));
             shown += 1;
             if shown >= TEXTURED_CAP {
                 break 'outer;
@@ -3682,7 +3716,7 @@ pub fn submit(host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) 
                     continue;
                 };
                 let mut instances: Vec<ModelInstance> = Vec::with_capacity(cells.len());
-                for &(x, y, z) in cells {
+                for &(x, y, z,power) in cells {
                     if hidden(x, y, z) {
                         continue;
                     }
@@ -3691,7 +3725,7 @@ pub fn submit(host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) 
                         origin[1] as f64 + f64::from(y),
                         origin[2] as f64 + f64::from(z),
                     ];
-                    instances.push(ghost_instance(at, ghost_tint_for_model(*index, tint),*index));
+                    instances.push(ghost_instance(at, wire_tint(power,ghost_tint_for_model(*index, tint)),*index));
                 }
                 if !instances.is_empty() {
                     let _ = event.draw.draw_model_instances(model_ref, &instances);
@@ -7170,7 +7204,7 @@ fn textured_selection_counts_only_clipped_runs(){
         let slice=RenderSlice::new(model.size,axis,mode,a,b);
         let want: BTreeSet<_>=model.layers.iter().enumerate().flat_map(|(y,rs)|rs.iter().flat_map(move |r|(r.x..r.x+r.len).map(move |x|(x,y as u16,r.z)))).filter(|&(x,y,z)|slice.contains(x as usize,y as usize,z as usize)).collect();
         let result=compute_preview_selection(&model,[10,20,30],[10.,20.,30.],slice,0,[0,0,0]);
-        let actual:BTreeSet<_>=result.groups.iter().flat_map(|(_,cells)|cells.iter().copied()).collect();
+        let actual:BTreeSet<_>=result.groups.iter().flat_map(|(_,cells)|cells.iter().map(|&(x,y,z,_)|(x,y,z))).collect();
         assert_eq!(actual,want);assert_eq!(result.available,want.len() as u64);assert_eq!(result.shown,want.len());
     }
 }
@@ -7318,4 +7352,17 @@ fn manual_placement_restriction_respects_real_subregions_and_layer(){
             for [x,y,z] in vertices{assert!((0.0..=1.0).contains(&x)&&(0.0..=1.0).contains(&z));let expected=match shape{"ascending_north"=>lo+1.-z,"ascending_south"=>lo+z,"ascending_east"=>lo+x,"ascending_west"=>lo+1.-x,_=>lo};assert!((y-expected).abs()<1e-5,"{shape} {y} {expected}");assert!(y<=lo+if rise{1.01}else{0.01});}
         }
     }}
+}
+
+#[test]fn lever_and_wire_state_models_follow_vanilla_geometry_and_tint(){
+ for face in ["floor","wall","ceiling"]{for facing in ["north","east","south","west"]{for power in [false,true]{
+  let s=format!("minecraft:lever[face={face},facing={facing},powered={power}]");let i=ghost_model_index(&s).unwrap();let key=crate::ghost_models::GHOST_MODEL_KEYS[i as usize];assert_eq!(redstone_model_key(&s).unwrap(),key);let m=lever_matrix(key).unwrap();
+  let p=[m[0]*0.5+m[2]*0.5+m[3],m[4]*0.5+m[6]*0.5+m[7],m[8]*0.5+m[10]*0.5+m[11]];
+  match (face,facing){("floor",_)=>assert!(p[1]<0.01),("ceiling",_)=>assert!(p[1]>0.99),("wall","north")=>assert!(p[2]>0.99),("wall","south")=>assert!(p[2]<0.01),("wall","east")=>assert!(p[0]<0.01),("wall","west")=>assert!(p[0]>0.99),_=>panic!()}
+ }}}
+ let dirs=["none","side","up"];
+ for a in dirs{for b in dirs{for c in dirs{for d in dirs{
+ let s=format!("minecraft:redstone_wire[north={a},east={b},south={c},west={d},power=12]");let index=ghost_model_index(&s).unwrap();assert_eq!(crate::ghost_models::GHOST_MODEL_KEYS[index as usize],redstone_model_key(&s).unwrap());assert_eq!(wire_power(&s),12);
+ }}}}
+ assert_eq!(wire_tint(0,0xa6ffffff),0xa64c0000);assert_eq!(wire_tint(15,0xa6ffffff),0xa6ff3200);assert_eq!(wire_tint(255,0xa6e8e8e8),0xa6e8e8e8);
 }

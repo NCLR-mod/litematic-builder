@@ -952,6 +952,7 @@ pub fn transform_state(state: &str, rot: u8, mirror: bool) -> String {
             }
             _ => val.to_string(),
         };
+        let key=if head=="minecraft:redstone_wire"{dir_vec(key).and_then(|(x,z)|{let (x,z)=xform_vec(x,z,rot,mirror);vec_dir(x,z)}).unwrap_or(key)}else{key};
         out.push(format!("{key}={new_val}"));
     }
     format!("{head}[{}]", out.join(","))
@@ -1070,4 +1071,10 @@ fn rectangular_rotation_keeps_far_cells_and_each_region_bounds(){
  assert_eq!(transform_state("minecraft:rail[shape=south_east]",0,true),"minecraft:rail[shape=south_west]");
  assert_eq!(transform_state("minecraft:rail[shape=north_west]",1,false),"minecraft:rail[shape=north_east]");
  for shape in ["north_south","east_west","ascending_north","ascending_east","ascending_south","ascending_west","south_east","south_west","north_east","north_west"]{let state=format!("minecraft:rail[shape={shape}]");let mut rotated=state.clone();for _ in 0..4{rotated=transform_state(&rotated,1,false);}assert_eq!(state,rotated);assert_eq!(state,transform_state(&transform_state(&state,0,true),0,true));}
+}
+
+#[test]fn wire_connections_rotate_and_mirror_with_schematic(){
+ let a="minecraft:redstone_wire[north=up,east=side,south=none,west=none,power=9]";
+ assert_eq!(transform_state(a,1,false),"minecraft:redstone_wire[east=up,south=side,west=none,north=none,power=9]");
+ assert_eq!(transform_state(a,0,true),"minecraft:redstone_wire[north=up,west=side,south=none,east=none,power=9]");
 }
