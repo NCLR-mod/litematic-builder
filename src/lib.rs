@@ -16,13 +16,13 @@ use std::sync::{Arc, Mutex};
 use horizon_core::nbt::JavaString;
 use mod_api::prelude::*;
 use mod_api::{
-    BlockEdit, BlockRun, BlockState, ClipBlock, ClipFluid, Capability, ClientHost, HostBlockStates, SoundSource, ConfigPath, Flow, GuiLayerDrawEvent, GuiRenderPostEvent,
+    BlockEdit, BlockRun, BlockState, ClipBlock, ClipFluid, Capability, ClientHost, HostBlockStates, SoundSource, ConfigPath, Flow, GuiRenderPostEvent,
     backend_mut_of, backend_of, BlockSide, Host, HostTransaction, Hooks, Identifier,
     GameMode, Hand, ItemKey, ItemResource,
     ItemStack, LevelRef, MenuClickedEvent, MenuClosedEvent, MenuReplace, MouseScrollingEvent,
     Command, CommandArgumentValue, CommandSource, PlayerLoggedOutEvent, PlayerRef, Registrar,
     RegistrationContext,
-    RegisterCommandsEvent, RegisterGuiLayersEvent, ResourceHandler, RunModCommandEvent,
+    RegisterCommandsEvent, ResourceHandler, RunModCommandEvent,
     ScheduledTaskEvent, TaskId, ClientTickPostEvent, ClientLevelLoadEvent, ClientLevelUnloadEvent, SubmitCustomGeometryEvent, PlayerLoggedInEvent,
     ModelBakingCompletedEvent, StandaloneModelsEvent,
     ServerHost, ServerStartedEvent, ServerTickEvent, ServerTickPhase, Tag,
@@ -144,8 +144,6 @@ struct PlayerData {
     chests: Vec<[i32; 3]>,
     /// true = 以玩家为中心铺（容易把人埋进墙里）；false = 铺在身前的空地（默认）
     centered: bool,
-    /// 未开工时按当前落点缓存的材料需求（投影名、维度、落点、需求）
-    need_cache: Option<(String, String, [i32; 3], HashMap<ItemKey, u64>)>,
     /// 这个玩家上一条提示（显示在控制页）
     status: String,
     /// 菜单点了「自动放置」后，等投影解析完就自动开工：落点 + 只放哪一层（None=整栋）+ 是否逐格
@@ -212,8 +210,6 @@ struct State {
     job: Option<Job>,
     ui: HashMap<u128, Ui>,
     dirs_ok: bool,
-    /// 没开工时要看材料清单的人
-    panel_owners: HashSet<u128>,
     /// tick 计数，用来节流刷新
     ticks: u64,
     /// 每个玩家上一次执行手持自动放置的服务端 tick（限制每 4 tick 最多 1 格，防止积压请求一次性爆发）
@@ -224,10 +220,6 @@ struct State {
     save: Option<SaveJob>,
     /// 玩家重进存档时从世界数据文件读出的待恢复投影/任务
     restore: Option<SavedActive>,
-    /// 最近一次推给玩家的进度面板（完成后用它显示 100%）
-    last_panel: HashMap<u128, hud::PanelState>,
-    /// 完成面板自动收起的 tick
-    panel_hide_at: HashMap<u128, u64>,
     /// 位置调整「灵魂出窍」：记录进入前的游戏模式/身体位置与朝向，确认或掉线时恢复
     spirit: HashMap<u128, (GameMode, [f64; 3], [f32; 2])>,
 }
@@ -243,14 +235,14 @@ impl Default for State {
             job: None,
             ui: HashMap::new(),
             dirs_ok: false,
-            panel_owners: HashSet::new(),
+
             ticks: 0,
             auto_last: HashMap::new(),
             min_level: DEFAULT_LEVEL,
             save: None,
             restore: None,
-            last_panel: HashMap::new(),
-            panel_hide_at: HashMap::new(),
+
+
             spirit: HashMap::new(),
         }
     }
@@ -639,7 +631,7 @@ fn control_items(
             .player(owner)
             .and_then(|player| player.is_creative(host))
             .unwrap_or(false);
-        let mut text = String::from("材料清单（详细清单在屏幕右侧）\n");
+        let mut text = String::from("材料清单（详细清单请在投影主菜单查看）\n");
         if creative {
             text.push_str("创造模式：直接生成，不消耗背包");
         } else {
@@ -1438,7 +1430,7 @@ fn drive_loading(host: &mut dyn ServerHost, state: &Mutex<State>) -> bool {
             let mut guard = state.lock().unwrap();
             let data = guard.data_mut(loading.owner);
             data.pending = Some(plan_arc.clone());
-            data.need_cache = None;
+
             match guard.restore.take() {
                 Some(s) if s.owner == loading.owner && s.source == source => Some(s),
                 Some(s) => { guard.restore = Some(s); None }
@@ -1501,18 +1493,6 @@ fn drive_loading(host: &mut dyn ServerHost, state: &Mutex<State>) -> bool {
                 }
             ),
         );
-        // 生存模式载入后就把材料清单亮出来，开工前也能对着补料
-        let creative = host
-            .player(loading.owner)
-            .and_then(|player| player.is_creative(host))
-            .unwrap_or(false);
-        if !creative {
-            state.lock().unwrap().panel_owners.insert(loading.owner);
-            let panel = panel_state(host, state, loading.owner);
-            if let Some(player) = host.player(loading.owner) {
-                hud::send(host, player, &panel);
-            }
-        }
         // 菜单「自动放置」请求：投影准备好后立刻在指定落点/指定层开工
         let (auto_req, chest_radius) = {
             let mut guard = state.lock().unwrap();
@@ -2033,7 +2013,7 @@ fn start_build(
     let plan_left: HashMap<ItemKey, u64> =
         required.iter().map(|(key, need)| (*key, *need)).collect();
     let mut guard = state.lock().unwrap();
-    guard.panel_owners.remove(&uuid);
+
     guard.job = Some(Job {
         owner: uuid,
         plan,
@@ -2087,8 +2067,6 @@ fn start_build(
     if let Some(player) = host.player(uuid) {
         hud::hide(host, player);
     }
-    // 立刻推一次 0% 面板，创造模式一两秒铺完时也能看到进度
-    push_panel(host, state, uuid);
     if consume {
         format!("开始搭建（跳过已完成方块，材料不足时暂停）：{} 格 / {} 层{}", total, layers, height_notice)
     } else {
@@ -2248,13 +2226,7 @@ fn shortage_report(
 fn stop_build(host: &mut dyn ServerHost, state: &Mutex<State>, uuid: u128) -> String {
     let job = {
         let mut guard = state.lock().unwrap();
-        guard.panel_owners.remove(&uuid);
-        if let Some(owner) = guard.job.as_ref().map(|job| job.owner) {
-            guard.panel_owners.remove(&owner);
-            if let Some(data) = guard.players.get_mut(&owner) {
-                data.need_cache = None;
-            }
-        }
+
         guard.job.take()
     };
     let Some(job) = job else {
@@ -2271,11 +2243,6 @@ fn stop_build(host: &mut dyn ServerHost, state: &Mutex<State>, uuid: u128) -> St
         total: job.total, valid_last_layer: job.valid_last_layer,
         dimension: job.dimension.clone(),
     });
-    {
-        let mut guard = state.lock().unwrap();
-        guard.last_panel.remove(&job.owner);
-        guard.panel_hide_at.remove(&job.owner);
-    }
     if let Some(player) = host.player(job.owner) {
         hud::hide(host, player);
     }
@@ -2372,7 +2339,6 @@ fn finish_completed_job(
     host: &mut dyn ServerHost,
     state: &Mutex<State>,
     job: Job,
-    show_final_panel: bool,
 ) {
     release_forceload(host, &job.dimension, &job.forced_chunks);
     let source = job.plan.source.clone();
@@ -2385,12 +2351,12 @@ fn finish_completed_job(
         clear_active(host);
         let mut guard = state.lock().unwrap();
         guard.restore = None;
-        guard.panel_owners.remove(&job.owner);
+
         if let Some(data) = guard.players.get_mut(&job.owner) {
             data.pending = None;
             data.auto_req = None;
             data.auto_chest_radius = 0;
-            data.need_cache = None;
+
         }
         drop(guard);
     } else if !source.is_empty() {
@@ -2405,31 +2371,6 @@ fn finish_completed_job(
             total: job.total, valid_last_layer: job.valid_last_layer,
             dimension: job.dimension.clone(),
         });
-    }
-    if show_final_panel {
-        if let Some(player) = host.player(job.owner) {
-            let mut final_panel = state
-                .lock()
-                .unwrap()
-                .last_panel
-                .get(&job.owner)
-                .cloned()
-                .unwrap_or_else(hud::PanelState::hidden);
-            if final_panel.total <= 0 {
-                final_panel.total = job.placed.min(i32::MAX as u64) as i32;
-            }
-            final_panel.visible = true;
-            final_panel.placed = final_panel.total;
-            final_panel.title = format!("搭建进度 100% · {source}");
-            final_panel.subtitle = format!("已完成 · 共 {} 格", job.placed);
-            hud::send(host, player, &final_panel);
-            let mut guard = state.lock().unwrap();
-            let at = guard.ticks + 120;
-            guard.last_panel.insert(job.owner, final_panel);
-            guard.panel_hide_at.insert(job.owner, at);
-        }
-    } else if let Some(player) = host.player(job.owner) {
-        hud::hide(host, player);
     }
     if job.auto_unload {
         // 通知客户端清掉本地虚影并回执 action 22
@@ -2724,24 +2665,6 @@ fn view_dimension(host: &mut dyn ServerHost, state: &Mutex<State>, owner: u128) 
     })
 }
 
-/// 右侧清单现在要刷给谁：任务主人 + 正在等材料清单的人
-fn panel_targets(state: &Mutex<State>) -> HashSet<u128> {
-    let guard = state.lock().unwrap();
-    let mut targets = guard.panel_owners.clone();
-    if let Some(job) = guard.job.as_ref() {
-        targets.insert(job.owner);
-    }
-    targets
-}
-
-fn push_panel(host: &mut dyn ServerHost, state: &Mutex<State>, owner: u128) {
-    let panel = panel_state(host, state, owner);
-    state.lock().unwrap().last_panel.insert(owner, panel.clone());
-    if let Some(player) = host.player(owner) {
-        hud::send(host, player, &panel);
-    }
-}
-
 /// 自动同步取料箱：把新出现在建筑附近（没任务时是玩家附近）的容器并进绑定，只增不减
 /// 这个容器里有没有本次投影需要的材料（自动同步只收这种箱子，免得误吃别的箱子）
 fn holds_needed(
@@ -2847,164 +2770,6 @@ fn sync_chests(host: &mut dyn ServerHost, state: &Mutex<State>) -> bool {
         }
     }
     changed
-}
-
-/// 把「每种材料要多少 / 背包里有多少」整理成右侧任务清单
-fn panel_state(host: &mut dyn ServerHost, state: &Mutex<State>, owner: u128) -> hud::PanelState {
-    let (plan, placed, shown_total, chunk, idle, job_required) = {
-        let guard = state.lock().unwrap();
-        match guard.job.as_ref().filter(|job| job.owner == owner) {
-            Some(job) => (
-                job.plan.clone(),
-                job.placed,
-                job.total,
-                job.chunk_pause,
-                false,
-                Some(job.required.clone()),
-            ),
-            None => match guard.pending_of(owner) {
-                // 没开工（比如材料不够被拒）也照旧给清单
-                Some(plan) => {
-                    let total = plan.total;
-                    (plan, 0, total, false, true, None)
-                }
-                None => return hud::PanelState::hidden(),
-            },
-        }
-    };
-    if idle
-        && host
-            .player(owner)
-            .and_then(|player| player.is_creative(host))
-            .unwrap_or(false)
-    {
-        return hud::PanelState::hidden();
-    }
-    let required = match job_required {
-        Some(required) => required,
-        None => {
-            let centered = state.lock().unwrap().centered_of(owner);
-            let live = host
-                .player(owner)
-                .and_then(|player| player.entity().position(host));
-            match live {
-                Some(position) => {
-                    let dimension = view_dimension(host, state, owner);
-                    let origin = place_origin(host, owner, &plan, position, centered);
-                    let cached = state
-                        .lock()
-                        .unwrap()
-                        .data(owner)
-                        .and_then(|data| data.need_cache.clone());
-                    if let Some((source, dim, cached_origin, needed)) = cached
-                        && source == plan.source
-                        && dim == dimension
-                        && cached_origin == origin
-                    {
-                        needed
-                    } else {
-                        let needed = effective_required(
-                            host,
-                            &dimension,
-                            &plan,
-                            origin,
-                            plan.first_layer,
-                            plan.last_layer,
-                        )
-                        .unwrap_or_else(|| plan.needed.clone());
-                        state.lock().unwrap().data_mut(owner).need_cache = Some((
-                            plan.source.clone(),
-                            dimension,
-                            origin,
-                            needed.clone(),
-                        ));
-                        needed
-                    }
-                }
-                None => plan.needed.clone(),
-            }
-        }
-    };
-
-    let chests = state.lock().unwrap().chests_of(owner);
-    let chest_dimension = view_dimension(host, state, owner);
-
-    let mut have: HashMap<ItemKey, i32> = HashMap::new();
-    if let Some(player) = host.player(owner)
-        && let Some(slots) = player.inventory_slots(host)
-    {
-        for (slot, stack) in slots {
-            if slot > 35 || stack.count() == 0 {
-                continue;
-            }
-            *have.entry(stack.item()).or_insert(0) += stack.count() as i32;
-        }
-    }
-    if !chests.is_empty() {
-        // 只查背包还不够的材料种类，背包已经够的不用再去问箱子
-        let want: HashMap<ItemKey, i32> = required
-            .iter()
-            .filter(|(key, need)| {
-                have.get(key).copied().unwrap_or(0) < **need as i32
-            })
-            .map(|(key, need)| (*key, *need as i32))
-            .collect();
-        if !want.is_empty() {
-            for (key, count) in chest_counts(host, &chest_dimension, &chests, &want) {
-                *have.entry(key).or_insert(0) += count;
-            }
-        }
-    }
-
-    let mut entries: Vec<hud::PanelEntry> = required
-        .iter()
-        .map(|(key, need)| {
-            let label = label_for(&plan, *key);
-            hud::PanelEntry {
-                item: raw_for_item(&plan, *key),
-                label,
-                have: have.get(key).copied().unwrap_or(0),
-                need: *need as i32,
-            }
-        })
-        .collect();
-    // 缺得最多的排前面
-    entries.sort_by(|a, b| {
-        let a_short = (a.need - a.have).max(0);
-        let b_short = (b.need - b.have).max(0);
-        b_short.cmp(&a_short).then(b.need.cmp(&a.need))
-    });
-    entries.truncate(64);
-
-    let short = entries
-        .iter()
-        .filter(|entry| entry.have < entry.need)
-        .count();
-    let subtitle = if chunk {
-        format!("区块没加载 · 已铺 {placed}/{shown_total} 格")
-    } else if idle {
-        if short == 0 {
-            format!("未开工 · 材料齐了，可以开始（{shown_total} 格）")
-        } else {
-            format!("未开工 · 缺 {short} 种 / 共 {shown_total} 格")
-        }
-    } else {
-        format!("已铺 {placed}/{shown_total} 格 · 缺 {short} 种")
-    };
-
-    let percent = if shown_total > 0 {
-        (placed as i64 * 100 / shown_total as i64).clamp(0, 100)
-    } else {
-        0
-    };
-    hud::PanelState {
-        visible: true,
-        title: format!("搭建进度 {}% · {}", percent, plan.source),
-        subtitle,
-        entries,
-        placed: placed.min(i32::MAX as u64) as i32,
-        total: shown_total.min(i32::MAX as u64) as i32,
-    }
 }
 
 // ── 点击处理 ──────────────────────────────────────────────────────────
@@ -3893,16 +3658,16 @@ fn process_bridge_requests(host: &mut dyn ServerHost, state: &Mutex<State>) {
             22 => {
                 // 一键搭建完成、客户端已清掉虚影后回执：再清一次服务端存档状态，
                 // 避免客户端延迟到达的 action 8 把刚清掉的活动投影又写回去；
-                // 保留 100% 完成面板，让它按原定时间自动收起。
+                // 完工提示和自动卸载逻辑保留。
                 clear_active(host);
                 let mut guard = state.lock().unwrap();
                 guard.restore = None;
-                guard.panel_owners.remove(&owner);
+
                 if let Some(data) = guard.players.get_mut(&owner) {
                     data.pending = None;
                     data.auto_req = None;
                     data.auto_chest_radius = 0;
-                    data.need_cache = None;
+
                 }
             }
             23 => {
@@ -3913,14 +3678,14 @@ fn process_bridge_requests(host: &mut dyn ServerHost, state: &Mutex<State>) {
                 {
                     let mut guard = state.lock().unwrap();
                     guard.restore = None;
-                    guard.panel_owners.remove(&owner);
-                    guard.last_panel.remove(&owner);
-                    guard.panel_hide_at.remove(&owner);
+
+
+
                     if let Some(data) = guard.players.get_mut(&owner) {
                         data.pending = None;
                         data.auto_req = None;
                         data.auto_chest_radius = 0;
-                        data.need_cache = None;
+
                     }
                 }
                 if let Some(player) = host.player(owner) {
@@ -4200,18 +3965,6 @@ impl Hooks for LitematicBuilder {
         client::set_ghost_refs(refs);
     }
 
-    fn register_gui_layers(
-        &self,
-        _: &RegistrationContext,
-        event: &mut RegisterGuiLayersEvent<'_>,
-    ) {
-        hud::register_layer(event);
-    }
-
-    fn gui_layer_draw(&self, host: &dyn ClientHost, event: &mut GuiLayerDrawEvent<'_>) {
-        hud::layer_draw(host, event);
-    }
-
     /// 投影菜单画在 HUD 之后：F1 隐藏屏幕按键时菜单仍可见，可在蓝图菜单里按 F1 清屏
     fn gui_render_post(&self, host: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) {
         client::gui_render_post(host, event);
@@ -4220,19 +3973,12 @@ impl Hooks for LitematicBuilder {
     fn touch_input(&self, host: &mut dyn ClientHost, event: &mut TouchInputEvent) -> Flow {
         // Leave native world-map/inventory/file-picker touches to their owner.
         if host.mod_screen().is_some()||host.observed_screen_id().is_some()||!host.playing(){return Flow::Continue}
-        // 客户端投影面板优先，其次才是服务端推来的材料清单
-        match client::touch(host, event) {
-            Flow::Continue => hud::touch(event),
-            handled => handled,
-        }
+        client::touch(host, event)
     }
 
     fn mouse_scrolling(&self, host: &mut dyn ClientHost, event: &mut MouseScrollingEvent) -> Flow {
         if host.mod_screen().is_some()||host.observed_screen_id().is_some()||!host.playing(){return Flow::Continue}
-        match client::wheel(event) {
-            Flow::Continue => hud::wheel(event),
-            handled => handled,
-        }
+        client::wheel(event)
     }
 
     // Do not subscribe a movement-input hook. Current NCLR treats a
@@ -4302,7 +4048,7 @@ impl Hooks for LitematicBuilder {
         let mut guard = self.state.lock().unwrap();
         guard.job = None;
         guard.players.clear();
-        guard.panel_owners.clear();
+
         guard.ui.clear();
         guard.restore = None;
         guard.spirit.clear();
@@ -4489,7 +4235,7 @@ impl Hooks for LitematicBuilder {
         let job = {
             let mut guard = self.state.lock().unwrap();
             guard.players.remove(&event.player);
-            guard.panel_owners.remove(&event.player);
+
             guard.ui.remove(&event.player);
             if guard
                 .loading
@@ -4584,7 +4330,7 @@ impl Hooks for LitematicBuilder {
             }
         }
 
-        // 计数 + 材料面板刷新 + 取料箱自动同步
+        // 计数 + 取料箱自动同步和任务持久化
         let tick_no = {
             let mut guard = self.state.lock().unwrap();
             guard.ticks = guard.ticks.wrapping_add(1);
@@ -4597,49 +4343,6 @@ impl Hooks for LitematicBuilder {
         if tick_no % 20 == 0 {
             persist_job(host, &self.state);
         }
-        if tick_no % 20 == 0 {
-            // 右侧搭建进度 + 材料清单面板：每秒刷新一次，显示已铺/总数、进度条和缺料
-            for owner in panel_targets(&self.state) {
-                push_panel(host, &self.state, owner);
-            }
-        }
-
-        // 到点收起完成面板
-        let due: Vec<u128> = {
-            let guard = self.state.lock().unwrap();
-            guard
-                .panel_hide_at
-                .iter()
-                .filter(|(_, at)| **at <= guard.ticks)
-                .map(|(owner, _)| *owner)
-                .collect()
-        };
-        for owner in due {
-            self.state.lock().unwrap().panel_hide_at.remove(&owner);
-            if let Some(player) = host.player(owner) {
-                hud::hide(host, player);
-            }
-        }
-        // 进度一变就推面板（不再只等每 20 tick），创造模式一两 tick 铺完也能看到数字跳
-        let changed = {
-            let guard = self.state.lock().unwrap();
-            guard.job.as_ref().and_then(|job| {
-                let last = guard.last_panel.get(&job.owner);
-                let need = match last {
-                    Some(panel) => {
-                        !panel.visible
-                            || panel.placed as u64 != job.placed
-                            || panel.total as u64 != job.total
-                    }
-                    None => true,
-                };
-                need.then_some(job.owner)
-            })
-        };
-        if let Some(owner) = changed {
-            push_panel(host, &self.state, owner);
-        }
-
         // 这一 tick 从哪开始铺
         let snapshot = {
             let guard = self.state.lock().unwrap();
@@ -4747,7 +4450,7 @@ impl Hooks for LitematicBuilder {
                 }
             };
             if let Some(job) = done {
-                finish_completed_job(host, &self.state, job, true);
+                finish_completed_job(host, &self.state, job);
             }
             return;
         }
@@ -5196,16 +4899,13 @@ impl Hooks for LitematicBuilder {
 
             if notice.is_none() && job_done(job) {
                 let job = guard.job.take().unwrap();
-                guard.panel_owners.remove(&job.owner);
-                if let Some(data) = guard.players.get_mut(&job.owner) {
-                    data.need_cache = None;
-                }
+
                 done_job = Some(job);
             }
         }
 
         if let Some(job) = done_job {
-            finish_completed_job(host, &self.state, job, false);
+            finish_completed_job(host, &self.state, job);
         }
         if let Some(notice) = notice {
             tell(host, &self.state, &notice);

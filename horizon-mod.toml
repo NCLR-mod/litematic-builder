@@ -1,7 +1,7 @@
 id = "litematic_builder"
 name = "投影搭建器"
-version = "0.27.68"
-description = "0.27.68：分批确认自动升层，防止大层卡顿与简化蓝图误判。"
+version = "0.27.69"
+description = "0.27.69：移除右侧常驻材料HUD，保留主菜单材料清单、原生导入及搭建逻辑。"
 
 
 authors = ["NCLR community"]
@@ -11,5 +11,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 256
 
 [wasm]
-sha512 = "e619494d5f4eb0d5147fbeeb4375b1faba3015e85d1ac2ee57e7776b11d0746052a7e85c1022f45901c49ea55dffcc497065af9357fbf05eea3eaf0435ec3db7"
+sha512 = "de9b29caa9c79ead834159ac276de2031782762bd9250e995a08d546fc0fd7555fb3af4fba3d50a27bcdebb051392f493a7829108dac2f86aabd3a6c5812d5a3"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

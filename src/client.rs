@@ -185,7 +185,6 @@ struct Ui {
     show_verifier:bool,
     show_outline:bool,
     show_info:bool,
-    show_material_hud:bool,
     original_colors:bool,
     /// 0=关（只显示左上角按钮），其余是当前全屏页面
     screen: Screen,
@@ -268,7 +267,7 @@ impl Default for Ui {
             layer_axis: 1,
             layer_end: 0,
             preview: true,
-            config_tab:0,layer_from_config:false,show_blocks:true,show_verifier:true,show_outline:true,show_info:true,show_material_hud:true,original_colors:true,
+            config_tab:0,layer_from_config:false,show_blocks:true,show_verifier:true,show_outline:true,show_info:true,original_colors:true,
             screen: Screen::Closed,
             selection_advanced: false,
             alpha_slot: 1,
@@ -1324,7 +1323,6 @@ fn clear_local_blueprint() {
     *lock(&PLACED) = (None, PlacedCache::new(), PlacedScan::new());
     *lock(&AUTO_PENDING) = Vec::new();
     *lock(&VERIFY) = None;
-    crate::hud::set_local_panel(None);
 }
 
 /// 服务端动作通道回话（自动放置结果 / 保存完成等）
@@ -2829,9 +2827,6 @@ pub fn tick(host: &mut dyn ClientHost) {
     auto_place_tick(host);
     if tick_no % 10 == 0 {
         sync_preview_tick(host);
-    }
-    if tick_no % 10 == 0 {
-        refresh_local_panel(host);
     }
     verify_tick(host);
     client_save_tick(host);
@@ -4343,7 +4338,7 @@ const LAYOUT_FILE: &str = "ui_layout.txt";
 const VISUAL_PREFS_FILE:&str="projection_view_v1.cfg";
 static PREFS_LAST:Mutex<Option<[u8;7]>>=Mutex::new(None);
 fn view_prefs(ui:&Ui)->[u8;7]{
- let bits=u8::from(ui.show_blocks)|(u8::from(ui.show_verifier)<<1)|(u8::from(ui.show_outline)<<2)|(u8::from(ui.show_info)<<3)|(u8::from(ui.show_material_hud)<<4)|(u8::from(ui.original_colors)<<5)|(u8::from(ui.auto_use_hold)<<6)|(u8::from(ui.placement_restriction)<<7);
+ let bits=u8::from(ui.show_blocks)|(u8::from(ui.show_verifier)<<1)|(u8::from(ui.show_outline)<<2)|(u8::from(ui.show_info)<<3)|(u8::from(ui.original_colors)<<5)|(u8::from(ui.auto_use_hold)<<6)|(u8::from(ui.placement_restriction)<<7);
  [b'L',b'P',b'V',b'2',bits,ui.alpha_slot.min(2),u8::from(ui.auto_layer)]
 }
 fn apply_view_prefs(ui:&mut Ui,bytes:&[u8])->bool{
@@ -4351,7 +4346,8 @@ fn apply_view_prefs(ui:&mut Ui,bytes:&[u8])->bool{
  let old=&a[..4]==b"LPV1";
  if (!old&&&a[..4]!=b"LPV2")||(old&&a[4]&0x80!=0)||a[5]>2||a[6]>1{return false}
  let bits=a[4];ui.show_blocks=bits&1!=0;ui.show_verifier=bits&2!=0;ui.show_outline=bits&4!=0;ui.show_info=bits&8!=0;
- ui.show_material_hud=bits&16!=0;ui.original_colors=bits&32!=0;ui.auto_use_hold=bits&64!=0;ui.placement_restriction=!old&&bits&128!=0;ui.alpha_slot=a[5];ui.auto_layer=a[6]!=0;
+ // Bit 4 was the removed material HUD. Older LPV1/LPV2 files remain valid.
+ ui.original_colors=bits&32!=0;ui.auto_use_hold=bits&64!=0;ui.placement_restriction=!old&&bits&128!=0;ui.alpha_slot=a[5];ui.auto_layer=a[6]!=0;
  true
 }
 fn load_view_prefs(host:&dyn ClientHost){
@@ -4364,7 +4360,6 @@ fn save_view_prefs(host:&dyn ClientHost){
  if *lock(&PREFS_LAST)==Some(data){return}
  if let Ok(path)=ConfigPath::new(VISUAL_PREFS_FILE)&&host.data_files().write(&path,&data).is_ok(){*lock(&PREFS_LAST)=Some(data);}
 }
-pub(crate) fn material_hud_enabled()->bool{lock(&UI).as_ref().is_none_or(|u|u.show_material_hud)}
 fn verification_kind<S:PartialEq,B:PartialEq>(actual:S,wanted:S,actual_block:B,wanted_block:B,air:bool)->Option<u8>{
  if air{Some(0)}else if actual==wanted{None}else if actual_block==wanted_block{Some(3)}else{Some(1)}
 }
@@ -4530,7 +4525,7 @@ fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext) {
 }
 
 /// 灵魂出窍调整时顶部的小面板：虚影固定在原地，玩家飞着对准后用「吸附准星」+ 微调按钮定位。
-/// 是否处于「调整位置（灵魂出窍）」状态（材料清单 HUD 在调整期间隐藏，让位给调整面板）
+/// 是否处于旧版调整位置状态
 pub fn spirit_active() -> bool {
     lock(&SPIRIT).is_some()
 }
@@ -4541,7 +4536,7 @@ fn draw_spirit_overlay(
     height: f32,
     hits: &mut Vec<(Target, [f32; 4])>,
 ) -> [f32; 4] {
-    // 放在原右侧材料清单的位置（右侧居中，同宽 172），调整时材料清单隐藏
+    // 旧版位置调整面板位于右侧居中
     let panel_w = 172.0_f32.min((width - 8.0).max(120.0));
     let pad = 5.0;
     let inner = panel_w - pad * 2.0;
@@ -4812,61 +4807,6 @@ fn local_materials(host: &dyn ClientHost, model: &Model) -> Vec<(String, i32, i3
             (label, count, have)
         })
         .collect()
-}
-
-/// 原版服务器没有服务端面板时，客户端自己算右侧材料清单和搭建进度
-fn refresh_local_panel(host: &dyn ClientHost) {
-    if crate::hud::server_live() {
-        crate::hud::set_local_panel(None);
-        return;
-    }
-    let Some(model) = lock(&MODEL).clone() else {
-        crate::hud::set_local_panel(None);
-        return;
-    };
-    let total = model.total;
-    let key=(*lock(&ORIGIN)).map(|origin|placed_key(&model,origin));
-    let (placed,evicted) = {
-        let cache=lock(&PLACED);
-        let valid=key.is_some() && cache.0.as_ref()==key.as_ref();
-        if valid {(cache.1.len() as u64,cache.1.evicted)}else{(0,false)}
-    };
-    let placed=placed.min(total);
-    let mut entries: Vec<crate::hud::PanelEntry> = local_materials(host, &model)
-        .into_iter()
-        .map(|(label, need, have)| crate::hud::PanelEntry {
-            item: label.clone(),
-            label,
-            have,
-            need,
-        })
-        .collect();
-    if entries.is_empty() {
-        crate::hud::set_local_panel(None);
-        return;
-    }
-    entries.sort_by(|a, b| {
-        (b.need - b.have)
-            .cmp(&(a.need - a.have))
-            .then(b.need.cmp(&a.need))
-    });
-    entries.truncate(64);
-    let short = entries.iter().filter(|entry| entry.have < entry.need).count();
-    let percent = if total > 0 { placed.saturating_mul(100)/total } else { 0 };
-    // The HUD's bar uses i32; retain the real u64 values in the text and
-    // scale both sides together if an exceptionally large model exceeds it.
-    let bar_total=total.min(i32::MAX as u64) as i32;
-    let bar_placed=if total>0 { ((u128::from(placed)*bar_total as u128)/u128::from(total)) as i32 } else {0};
-    let mode=if model.simplified{"简化预览"}else if evicted{"缓存确认"}else{"已确认"};
-    crate::hud::set_local_panel(Some(crate::hud::PanelState {
-        visible: true,
-        title: format!("{mode} {percent}% · {}", model.name),
-        subtitle: format!("确认 {placed}/{total} 格 · 缺 {short} 种材料"),
-        entries,
-        placed: bar_placed,
-        total: bar_total,
-    }));
-
 }
 
 fn draw_materials(host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits: &mut Vec<(Target, [f32; 4])>) {
@@ -5667,7 +5607,7 @@ fn draw_config(draw:&mut dyn DrawContext,width:f32,height:f32,ui:&Ui,hits:&mut V
    if y+14.<height{text_line(draw,"放置限制只拦截错误手动放置，不自动取材。",0xFFA8A8A8,x,w,&mut y);}
   }
   1=>{
-   draw_buttons(draw,x,y,w,&[(Target::ConfigToggle(3),format!("方块信息：{}",on(ui.show_info))),(Target::ConfigToggle(4),format!("材料HUD：{}",on(ui.show_material_hud)))],hits);y+=28.;
+   draw_buttons(draw,x,y,w,&[(Target::ConfigToggle(3),format!("方块信息：{}",on(ui.show_info)))],hits);y+=28.;
    draw_buttons(draw,x,y,w,&[(Target::ConfigToggle(1),format!("校验标记：{}",on(ui.show_verifier))), (Target::Button(Btn::Verify),"运行校验".into())],hits);y+=28.;
    if y+14.<height{if let Some(line)=verify_summary(){text_line(draw,&line,0xFFA8A8A8,x,w,&mut y);}}
   }
@@ -6173,7 +6113,7 @@ fn act(host: &mut dyn ClientHost, target: Target) {
         }
         Target::ConfigToggle(n)=>{
             let mut guard=lock(&UI);let ui=guard.get_or_insert_with(Ui::default);
-            match n{0=>{ui.show_blocks=!ui.show_blocks;clear_easy_hold();},1=>ui.show_verifier=!ui.show_verifier,2=>ui.show_outline=!ui.show_outline,3=>ui.show_info=!ui.show_info,4=>ui.show_material_hud=!ui.show_material_hud,5=>ui.original_colors=!ui.original_colors,_=>{}}
+            match n{0=>{ui.show_blocks=!ui.show_blocks;clear_easy_hold();},1=>ui.show_verifier=!ui.show_verifier,2=>ui.show_outline=!ui.show_outline,3=>ui.show_info=!ui.show_info,5=>ui.original_colors=!ui.original_colors,_=>{}}
         }
         Target::VerifyStart=>start_verify(host),
         Target::VerifyFilter(filter)=>{
@@ -6594,7 +6534,7 @@ fn act(host: &mut dyn ClientHost, target: Target) {
                 set_screen(Screen::Files);
             }
             MainBtn::UnloadBlueprint => {
-                // 右侧进度/材料面板随卸载立刻消失（本机面板直接清，服务端面板让它隐藏）
+                // 卸载本地投影并通知服务端清理
                 clear_local_blueprint();
                 let req = crate::bridge::Request { action: 23, ..Default::default() };
                 let _ = crate::bridge::send(host, &req);
@@ -7204,8 +7144,10 @@ fn textured_selection_counts_only_clipped_runs(){
 #[cfg(test)]
 #[test]
 fn original_config_preferences_roundtrip_without_arming_placement(){
- let mut src=Ui::default();src.show_blocks=false;src.show_material_hud=false;src.show_outline=false;src.show_info=false;src.alpha_slot=2;src.auto_layer=false;src.auto_use_hold=false;src.original_colors=false;src.auto_place=true;src.placement_restriction=true;
+ let mut src=Ui::default();src.show_blocks=false;src.show_outline=false;src.show_info=false;src.alpha_slot=2;src.auto_layer=false;src.auto_use_hold=false;src.original_colors=false;src.auto_place=true;src.placement_restriction=true;
  let bytes=view_prefs(&src);let mut next=Ui::default();assert!(apply_view_prefs(&mut next,&bytes));assert_eq!(view_prefs(&next),bytes);assert!(!next.auto_place);
+ // Existing settings may retain the removed HUD's enabled bit. Ignore it.
+ let mut formerly_enabled=bytes;formerly_enabled[4]|=16;assert!(apply_view_prefs(&mut next,&formerly_enabled));assert_eq!(view_prefs(&next),bytes);
  let mut invalid=bytes;invalid[3]=b'1';assert!(!apply_view_prefs(&mut next,&invalid));assert_eq!(view_prefs(&next),bytes);
  let mut legacy=bytes;legacy[3]=b'1';legacy[4]&=127;assert!(apply_view_prefs(&mut next,&legacy));assert!(!next.placement_restriction);
  assert!(!apply_view_prefs(&mut next,&bytes[..6]));

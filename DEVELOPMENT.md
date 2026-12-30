@@ -42,3 +42,7 @@ Validation: 10/10 native tests including 15 axis/mode round trips, cross-scope a
 ### 0.27.60 - Retain requested render range across clipping
 
 Fix regression in 0.27.59: when X 4-9 is temporarily displayed as 2-2 on a width-three model or rotation, the requested endpoints are preserved separately. Only real range edits or explicitly enabled auto-layer progress update requested state; untouched clipped endpoints stay intact, no-op boundary presses never dirty the file, defaults and legacy restoration do not overwrite storage. Preserve the LPR1 format, scope separation, errors and automatic placement disarmed on reload.
+
+### 0.27.69 — Remove the always-on materials HUD
+
+Remove the right-side HUD registration, rendering, touch/wheel capture, local inventory polling and server-side periodic progress/material panel broadcasts. Explicit Materials menu and local/server material queries, missing-material checks, placement and completion/automatic unloading remain available. Retain the optional legacy panel packet schema only as a hidden handshake; incoming older panels are ignored. LPV1/LPV2 option bit 4 is ignored without affecting the remaining preferences.
