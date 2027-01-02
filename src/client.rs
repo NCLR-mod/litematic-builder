@@ -188,6 +188,8 @@ struct Ui {
     original_colors:bool,
     /// 0=关（只显示左上角按钮），其余是当前全屏页面
     screen: Screen,
+    position_edit: bool, // transient HUD only: never capture movement
+    position_advanced: bool,
     /// 选区模式按钮的显示状态：0 简易 / 1 高级
     selection_advanced: bool,
     /// 虚影不透明度档位：0=45% 1=65% 2=82%
@@ -269,6 +271,8 @@ impl Default for Ui {
             preview: true,
             config_tab:0,layer_from_config:false,show_blocks:true,show_verifier:true,show_outline:true,show_info:true,original_colors:true,
             screen: Screen::Closed,
+            position_edit: false,
+            position_advanced: false,
             selection_advanced: false,
             alpha_slot: 1,
             mat_page: 0,
@@ -1084,6 +1088,7 @@ enum Btn {
     Front,
     Center,
     Aim,
+    AimCorner,
     Step,
     Alpha,
     MoveX(i32),
@@ -1138,6 +1143,9 @@ enum Target {
     /// 灵魂出窍调整位置：确认 / 取消
     SpiritConfirm,
     SpiritCancel,
+    PositionOpen,
+    PositionDone,
+    PositionAdvanced,
     /// 返回上一级 / 返回游戏
     Back,
     Close,
@@ -1198,7 +1206,7 @@ fn poll_native_import(host:&dyn ClientHost){
             IMPORT_ACTIVE.store(false,Ordering::Relaxed);
             if copied>0{
                 WANT_LIST.store(true,Ordering::Relaxed);
-                set_status(format!("已从系统文件导入 {copied} 个蓝图，刷新后选择加载"),false);
+                set_status(format!("已导入 {copied} 个蓝图，点文件名加载并进入定位"),false);
             }else{set_status("没有导入文件（已取消或文件不符合要求）",false);}
         }
         DataFileImport::Unavailable=>{
@@ -1312,6 +1320,8 @@ fn set_status(text: impl Into<String>, bad: bool) {
 
 /// 清掉客户端当前投影的本地虚影/落点/材料与进度缓存（卸载或完工自动卸载共用）
 fn clear_local_blueprint() {
+    if let Some(ui)=lock(&UI).as_mut(){ui.position_edit=false;ui.auto_place=false;}
+    *lock(&REPEAT_HOLD)=None;
     clear_easy_hold();
     *lock(&LAYER_PASS)=None;
     *lock(&MODEL) = None;
@@ -2639,7 +2649,7 @@ fn auto_place_tick(host: &mut dyn ClientHost) {
         clear_easy_hold();return;
     }
     let ui = lock(&UI).clone().unwrap_or_default();
-    if ui.screen != Screen::Closed || !ui.preview || !ui.show_blocks || !ui.auto_place || !host.playing() {
+    if ui.position_edit || ui.screen != Screen::Closed || !ui.preview || !ui.show_blocks || !ui.auto_place || !host.playing() {
         clear_easy_hold();return;
     }
     let tick_now=TICK_NO.load(Ordering::Relaxed);
@@ -2808,6 +2818,7 @@ fn sync_preview_tick(host: &mut dyn ClientHost) {
         return;
     };
     let ui = lock(&UI).clone().unwrap_or_default();
+    if ui.position_edit{return;} // only persist confirmed final placement
     let layer = if ui.single_y() { ui.slice(&model).min as i32 } else { -1 };
     let key = (model.name.clone(), origin, layer);
     if *lock(&LAST_SYNC) == Some(key.clone()) {
@@ -2830,18 +2841,20 @@ fn sync_preview_tick(host: &mut dyn ClientHost) {
 /// 客户端 tick：文件 IO 和解析都在这里推进（每 tick 一点，不卡帧）
 /// 调整位置页面：按住 X/Y/Z 的 −/＋ 按钮超过 0.3 秒后每 4 tick 连续移动，解决长距离只能疯狂点的问题
 fn placement_hold_tick(host: &mut dyn ClientHost, tick_no: u32) {
-    let screen = lock(&UI).as_ref().map(|u| u.screen).unwrap_or(Screen::Closed);
-    if screen != Screen::Placement && lock(&SPIRIT).is_none() {
+    let (screen,position_edit)=lock(&UI).as_ref().map(|u|(u.screen,u.position_edit)).unwrap_or((Screen::Closed,false));
+    if !host.playing()||host.observed_screen_id().is_some()||host.mod_screen().is_some()||
+       (screen!=Screen::Placement&&!position_edit&&lock(&SPIRIT).is_none()) {
         *lock(&REPEAT_HOLD) = None;
         return;
     }
     let pressed = *lock(&PRESS);
     let Some((_, target)) = pressed.filter(|(_, t)| {
-        matches!(t, Target::Button(Btn::MoveX(_) | Btn::MoveY(_) | Btn::MoveZ(_)))
+        matches!(t, Target::Button(Btn::MoveX(_) | Btn::MoveY(_) | Btn::MoveZ(_))) && {let p=*lock(&CURSOR);hit_target(p[0],p[1])==Some(*t)}
     }) else {
         *lock(&REPEAT_HOLD) = None;
         return;
     };
+    if position_pending(){*lock(&REPEAT_HOLD)=None;return;}
     let mut hold = lock(&REPEAT_HOLD);
     match *hold {
         Some((t, start, last)) if t == target => {
@@ -2949,6 +2962,7 @@ pub fn tick(host: &mut dyn ClientHost) {
         set_status(String::new(), false);
     }
     let restored = lock(&RESTORE).take().filter(|r| r.source == name);
+    let fresh=restored.is_none()&&preserved_origin.is_none();
     {
         let mut cached = lock(&UI);
         let ui = cached.get_or_insert_with(Ui::default);
@@ -2975,7 +2989,7 @@ pub fn tick(host: &mut dyn ClientHost) {
     } else {
         front_origin(host, &model)
     };
-    *lock(&STEP) = 1;
+    if fresh{*lock(&STEP)=1;}
     *lock(&MODEL) = Some(model);
     MODEL_GEN.fetch_add(1, Ordering::Relaxed);
     *lock(&LAYER_PASS)=None;
@@ -2986,8 +3000,13 @@ pub fn tick(host: &mut dyn ClientHost) {
     lock(&VANILLA_PENDING).clear();
     *lock(&AUTO_PENDING) = Vec::new();
     *lock(&VERIFY) = None;
-    // Preserve normal movement and sprint after loading. The old placement
-    // menu and automatic freecam are intentionally no longer entered.
+    // A fresh explicit load exposes position controls in the live world,
+    // never the full-screen legacy placement page or free camera. Restores
+    // and rotations preserve the existing UI instead of moving the player.
+    if fresh && lock(&UI).as_ref().is_some_and(|ui|ui.screen==Screen::Closed){
+        open_position_editor();
+        if dropped==0{set_status("对准地面，点击准星中心或准星原点，再微调坐标",false);}
+    }
     SPIRIT_AFTER_LOAD.store(false, Ordering::Relaxed);
 }
 
@@ -3043,13 +3062,44 @@ fn center_origin(host: &dyn ClientHost, model: &Model) -> Option<[i32; 3]> {
 }
 
 /// 准星指向的方块顶面，水平方向以它为中心
-fn aim_origin(host: &dyn ClientHost, model: &Model) -> Option<[i32; 3]> {
-    let hit = host.raycast(64.0)?;
-    Some([
-        hit.block_x - model.size[0] / 2,
-        hit.block_y + 1 - model.first as i32,
-        hit.block_z - model.size[2] / 2,
-    ])
+fn hit_origin(hit:[i32;3],size:[i32;3],first:usize,center:bool)->Option<[i32;3]>{
+    if size.iter().any(|&v|v<=0){return None}
+    let dx=if center{size[0]/2}else{0};
+    let dz=if center{size[2]/2}else{0};
+    Some([hit[0].checked_sub(dx)?,hit[1].checked_add(1)?.checked_sub(i32::try_from(first).ok()?)?,hit[2].checked_sub(dz)?])
+}
+fn aim_origin_mode(host:&dyn ClientHost,model:&Model,center:bool)->Option<[i32;3]>{
+    let hit=host.raycast(64.0)?;
+    hit_origin([hit.block_x,hit.block_y,hit.block_z],model.size,model.first,center)
+}
+fn moved_origin(origin:[i32;3],delta:[i32;3],step:i32)->Option<[i32;3]>{
+    Some([origin[0].checked_add(delta[0].checked_mul(step)?)?,origin[1].checked_add(delta[1].checked_mul(step)?)?,origin[2].checked_add(delta[2].checked_mul(step)?)?])
+}
+fn position_pending()->bool{lock(&WANT).is_some()||lock(&PARSING).is_some()}
+fn open_position_editor(){
+    let mut g=lock(&UI);let ui=g.get_or_insert_with(Ui::default);
+    ui.position_edit=true;ui.position_advanced=false;ui.screen=Screen::Closed;ui.auto_place=false;ui.preview=true;
+    drop(g);clear_easy_hold();clear_overlay_input();*lock(&REPEAT_HOLD)=None;
+}
+fn finish_position_editor(){
+    if let Some(ui)=lock(&UI).as_mut(){ui.position_edit=false;ui.auto_place=false;}
+    clear_easy_hold();clear_overlay_input();*lock(&REPEAT_HOLD)=None;*lock(&LAST_SYNC)=None;
+}
+fn apply_origin(model:&Model,origin:[i32;3])->bool{
+    // Bound coordinates to valid world horizontal range and checked extents.
+    if !valid_projection_origin(origin,model.size){set_status("投影位置超出世界范围",true);return false}
+    if *lock(&ORIGIN)==Some(origin){return true}
+    *lock(&ORIGIN)=Some(origin);
+    if let Some(ui)=lock(&UI).as_mut(){ui.auto_place=false;}
+    clear_easy_hold();*lock(&VERIFY)=None;*lock(&LAYER_PASS)=None;
+    *lock(&AIM_GHOST)=None;*lock(&PREVIEW_SELECT)=None;*lock(&LAST_SYNC)=None;
+    *lock(&PLACED)=(None,PlacedCache::new(),PlacedScan::new());
+    lock(&VANILLA_PENDING).clear();lock(&AUTO_PENDING).clear();
+    *lock(&AUTO_CREDIT)=0;
+    true
+}
+fn valid_projection_origin(origin:[i32;3],size:[i32;3])->bool{
+    (0..3).all(|i|size[i]>0&&origin[i].checked_add(size[i]-1).is_some_and(|end|i==1||(-30_000_000..=29_999_999).contains(&origin[i])&&(-30_000_000..=29_999_999).contains(&end)))
 }
 
 /// 当前落点；还没设定时用身前落点兜底并记下来
@@ -3391,7 +3441,7 @@ pub fn interaction_triggered(host:&mut dyn ClientHost,event: &mut InteractionKey
     // proceed; do not arm just by moving the view during that hold.
     if event.key!=InteractionKey::Use{return Flow::Continue}
     let ui=lock(&UI).clone().unwrap_or_default();
-    if ui.screen!=Screen::Closed||!ui.preview||!host.playing(){return Flow::Continue}
+    if ui.position_edit||ui.screen!=Screen::Closed||!ui.preview||!host.playing(){return Flow::Continue}
     if ui.auto_place&&ui.auto_use_hold&&ui.show_blocks {
         let held=use_down(host);
         let press=event.attempt==InteractionAttempt::Press;
@@ -3706,7 +3756,7 @@ pub fn submit(host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) 
 
     // 有原版贴图的方块：引擎每帧实例上限 16384，小投影全部显示；超大型投影按离相机最近
     // 动态选满 15500 格（不再全图隔格抽稀，移动视角后自动换到新区域），组顺序保持稳定不闪烁。
-    if ui.show_blocks{
+    if ui.show_blocks||ui.position_edit{
     ensure_preview_selection(&model, origin, camera, slice);
     {
         let select_guard = lock(&PREVIEW_SELECT);
@@ -3768,7 +3818,7 @@ pub fn submit(host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) 
         }
     }
 
-    if !ui.show_outline{return}
+    if !ui.show_outline&&!ui.position_edit{return}
     // 整栋包围盒 + 当前层外框，方便判断落点对不对
     let mut lines: Vec<WorldLine> = Vec::new();
     let (x0, z0) = (origin[0] as f64, origin[2] as f64);
@@ -4481,6 +4531,10 @@ fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext) {
             *lock(&HITS) = hits;
             return;
         }
+        if ui.position_edit && lock(&MODEL).is_some(){
+            let rect=draw_position_editor(draw,width,height,&mut hits);
+            *lock(&RECT)=rect;*lock(&HITS)=hits;return;
+        }
         let tp = tab_origin(width, height);
         let rect = [tp[0], tp[1], TAB_W, TAB_H];
         let mut hits = vec![(Target::Tab, rect)];
@@ -4516,6 +4570,15 @@ fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext) {
             let x1 = (rect[0] + rect[2]).max(mark[0] + mark[2]);
             let y1 = (rect[1] + rect[3]).max(mark[1] + mark[3]);
             area = [x0, y0, x1 - x0, y1 - y0];
+        }
+        if next==0 && lock(&MODEL).is_some(){
+            let mut mx=tp[0]+TAB_W+4.;let mut my=tp[1];
+            if mx+TAB_W>width-2.{mx=tp[0];my=if tp[1]+2.*TAB_H+4.<=height{tp[1]+TAB_H+4.}else{(tp[1]-TAB_H-4.).max(0.)};}
+            let pos=[mx,my,TAB_W.min(width),TAB_H.min(height)];
+            let _=draw.widget_button(pos,&Text::literal("定位"),true,hover(pos));
+            hits.push((Target::PositionOpen,pos));
+            let x=area[0].min(pos[0]);let y=area[1].min(pos[1]);
+            area=[x,y,(area[0]+area[2]).max(pos[0]+pos[2])-x,(area[1]+area[3]).max(pos[1]+pos[3])-y];
         }
         *lock(&RECT) = area;
         *lock(&HITS) = hits;
@@ -4737,6 +4800,65 @@ fn draw_spirit_overlay(
     [x, y, panel_w, h]
 }
 
+// Compact mobile HUD: only its actual buttons consume touch. Leave the
+// world visible and the entire right side available for camera gestures.
+fn position_editor_layout(width:f32,height:f32,count:usize)->([f32;4],Vec<[f32;4]>){
+    let w=(width*0.46).min(176.).max(1.);
+    let pad=3.;let gap=2.;
+    let rows=count.div_ceil(2).max(1);
+    let y=(height*if rows<=2{0.20}else{0.06}).max(1.);
+    let top=29.;
+    let bh=((height*0.72-top-(rows-1)as f32*gap-2.*pad)/rows as f32).clamp(1.,24.);
+    let rw=((w-pad*2.-gap)/2.).max(1.);
+    let rects=(0..count).map(|i|[4.+pad+(i%2)as f32*(rw+gap),y+top+(i/2)as f32*(bh+gap),rw,bh]).collect();
+    ([4.,y,w,top+rows as f32*bh+(rows-1)as f32*gap+pad],rects)
+}
+fn position_targets(step:i32,rot:u8,mirror:bool)->[(Target,String);12]{
+    [
+        (Target::Button(Btn::Aim),"准星中心".into()),
+        (Target::Button(Btn::AimCorner),"准星原点".into()),
+        (Target::Button(Btn::MoveX(-1)),format!("X−{step}")),
+        (Target::Button(Btn::MoveX(1)),format!("X＋{step}")),
+        (Target::Button(Btn::MoveY(-1)),format!("Y−{step}")),
+        (Target::Button(Btn::MoveY(1)),format!("Y＋{step}")),
+        (Target::Button(Btn::MoveZ(-1)),format!("Z−{step}")),
+        (Target::Button(Btn::MoveZ(1)),format!("Z＋{step}")),
+        (Target::Button(Btn::Step),format!("步长:{step}")),
+        (Target::Button(Btn::Rotate),format!("旋转:{}°",u32::from(rot&3)*90)),
+        (Target::Button(Btn::Mirror),format!("镜像:{}",if mirror{"开"}else{"关"})),
+        (Target::PositionDone,"确认位置".into()),
+    ]
+}
+fn draw_position_editor(draw:&mut dyn DrawContext,width:f32,height:f32,hits:&mut Vec<(Target,[f32;4])>)->[f32;4]{
+    let advanced=lock(&UI).as_ref().is_some_and(|ui|ui.position_advanced);
+    let targets=if advanced{position_targets(*lock(&STEP),*lock(&ROT),*lock(&MIRROR)).to_vec()}else{
+        vec![(Target::Button(Btn::Aim),"准星中心".into()),(Target::Button(Btn::AimCorner),"准星原点".into()),
+             (Target::PositionAdvanced,"微调/旋转".into()),(Target::PositionDone,"确认位置".into())]
+    };
+    let (panel,rects)=position_editor_layout(width,height,targets.len());
+    let [x,y,w,_]=panel;
+    draw.fill(panel,0xBF101018);
+    draw.text("投影定位",[x+3.,y+2.],ACCENT,true);
+    if advanced{
+        let back=[x+w-36.,y+1.,32.,9.];
+        let _=draw.widget_button(back,&Text::literal("简洁"),true,hover(back));
+        hits.push((Target::PositionAdvanced,back));
+    }
+    let coord=lock(&ORIGIN).map(|o|format!("X{} Y{} Z{}",o[0],o[1],o[2])).unwrap_or_else(||"未选落点".into());
+    let coord=cut(draw,&coord,(w-6.).max(1.));draw.text(&coord,[x+3.,y+11.],TEXT,true);
+    let (status,bad)=lock(&STATUS).clone().filter(|(t,_)|!t.is_empty()).unwrap_or(("对准地面后点击定位".into(),false));
+    let pending=position_pending();
+    let status=if pending{"正在加载投影…"}else{&status};
+    let status=cut(draw,status,(w-6.).max(1.));draw.text(&status,[x+3.,y+20.],if bad{MISS}else{DIM},true);
+    for ((target,label),rect) in targets.into_iter().zip(rects){
+        let enabled=!pending;
+        let label=cut(draw,&label,(rect[2]-4.).max(1.));
+        let _=draw.widget_button(rect,&Text::literal(label),enabled,hover(rect));
+        if enabled{hits.push((target,rect));}
+    }
+    panel
+}
+
 fn screen_title(draw: &mut dyn DrawContext, width: f32, title: &str, back_label: &str, hits: &mut Vec<(Target, [f32; 4])>) {
     // Keep the entire navigation inside the established left touch-safe zone.
     let safe=(width*0.56).max(20.);
@@ -4771,7 +4893,7 @@ fn main_grid(width:f32,height:f32,count:usize)->(Vec<[f32;4]>,[[f32;4];3],f32){
 fn draw_main(_host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, height: f32, ui: &Ui, hits: &mut Vec<(Target, [f32; 4])>) {
     let main=[
         (Target::Main(MainBtn::Load),"加载原理图"),
-        (Target::Main(MainBtn::Loaded),"已加载蓝图"),
+        (Target::Main(MainBtn::PlaceList),"调整投影位置"),
         (Target::Main(MainBtn::Materials),"材料清单"),
         (Target::Main(MainBtn::Verifier),"原理图校验器"),
         (Target::Main(MainBtn::RegionEditor),"区域选择编辑"),
@@ -4782,7 +4904,7 @@ fn draw_main(_host: &dyn ClientHost, draw: &mut dyn DrawContext, width: f32, hei
         (Target::Main(MainBtn::Layer),"渲染层"),
     ];
     let extended=[
-        (Target::Main(MainBtn::PlaceList),"准星重新定位"),
+        (Target::Main(MainBtn::PlaceList),"调整投影位置"),
         (Target::Main(MainBtn::SaveWorld),"保存当前建筑"),
         (Target::Main(MainBtn::UnloadBlueprint),"卸载蓝图"),
         (Target::Main(MainBtn::Auto),"自动放置"),
@@ -6050,10 +6172,11 @@ pub fn touch(host: &mut dyn ClientHost, event: &mut TouchInputEvent) -> Flow {
                     Flow::Cancel
                 }
                 Some(target @ (Target::SavePoint(_)
+                    | Target::PositionOpen | Target::PositionDone | Target::PositionAdvanced
                     | Target::SpiritConfirm
                     | Target::SpiritCancel
                     | Target::Button(
-                        Btn::Aim
+                        Btn::Aim | Btn::AimCorner
                         | Btn::Step
                         | Btn::Rotate
                         | Btn::Mirror
@@ -6082,7 +6205,8 @@ pub fn touch(host: &mut dyn ClientHost, event: &mut TouchInputEvent) -> Flow {
             let Some((_, target)) = pressed else {
                 return if open { Flow::Cancel } else { Flow::Continue };
             };
-            if event.phase==2 && hit_target(px, py) == Some(target) {
+            let repeated={let mut g=lock(&REPEAT_HOLD);let repeated=g.is_some_and(|(t,start,last)|t==target&&last!=start);*g=None;repeated};
+            if event.phase==2 && hit_target(px, py) == Some(target) && !repeated {
                 act(host, target);
             }
             Flow::Cancel
@@ -6120,6 +6244,7 @@ fn set_screen(screen: Screen) {
     let mut guard = lock(&UI);
     let ui = guard.get_or_insert_with(Ui::default);
     ui.screen = screen;
+    if screen!=Screen::Closed{ui.position_edit=false;}
 }
 
 fn send_save_request(host: &mut dyn ClientHost, center: [i32; 3], size: [i32; 3]) {
@@ -6162,6 +6287,19 @@ fn act(host: &mut dyn ClientHost, target: Target) {
         Target::Tab => {
             WANT_LIST.store(true, Ordering::Relaxed);
             set_screen(Screen::Main);
+        }
+        Target::PositionOpen=>{
+            if lock(&MODEL).is_none()||position_pending(){set_status("先等蓝图加载完成",true);}
+            else{open_position_editor();set_status("对准地面，选择中心或原点",false);}
+        }
+        Target::PositionAdvanced=>{
+            if let Some(ui)=lock(&UI).as_mut(){if ui.position_edit{ui.position_advanced=!ui.position_advanced;}}
+            clear_overlay_input();*lock(&REPEAT_HOLD)=None;
+        }
+        Target::PositionDone=>{
+            if position_pending(){set_status("正在加载，请稍等",true);return;}
+            if lock(&ORIGIN).is_none(){set_status("请先选定落点",true);return;}
+            finish_position_editor();set_status("已确认投影位置",false);
         }
         Target::SpiritConfirm => finish_spirit(host, true),
         Target::SpiritCancel => finish_spirit(host, false),
@@ -6215,6 +6353,7 @@ fn act(host: &mut dyn ClientHost, target: Target) {
                 return;
             };
             if let Some(ui) = lock(&UI).as_mut() {
+                ui.position_edit=false;ui.auto_place=false;
                 ui.pick = index;
             }
             // Loading never starts a movement-capturing free camera.
@@ -6592,9 +6731,8 @@ fn act(host: &mut dyn ClientHost, target: Target) {
         }
         Target::Main(button) => match button {
             MainBtn::PlaceList => {
-                // Direct positioning only; no old placement menu or movement hook.
-                if lock(&MODEL).is_none(){set_status("先加载蓝图，再调整位置",true);}
-                else {act(host,Target::Button(Btn::Aim));set_screen(Screen::Closed);}
+                // Close the opaque menu before aiming at the world.
+                act(host,Target::PositionOpen);
             }
             MainBtn::Loaded => set_screen(Screen::Manager),
             MainBtn::Load => {
@@ -6761,22 +6899,14 @@ fn act(host: &mut dyn ClientHost, target: Target) {
                 },
                 None => set_status("先加载一个投影", true),
             },
-            Btn::Aim => match lock(&MODEL).clone() {
-                Some(model) => match aim_origin(host, &model) {
-                    Some(origin) => {
-                        *lock(&ORIGIN) = Some(origin);
-                        set_status(
-                            format!(
-                                "落点：准星 X {} Y {} Z {}",
-                                origin[0], origin[1], origin[2]
-                            ),
-                            false,
-                        );
-                    }
-                    None => set_status("准星没有对着方块", true),
-                },
-                None => set_status("先加载一个投影", true),
-            },
+            Btn::Aim|Btn::AimCorner => {
+                if position_pending(){set_status("正在加载投影，请稍等",true);return;}
+                let Some(model)=lock(&MODEL).clone()else{set_status("先加载一个投影",true);return;};
+                let center=button==Btn::Aim;
+                if let Some(origin)=aim_origin_mode(host,&model,center){
+                    if apply_origin(&model,origin){set_status(format!("{} X{} Y{} Z{}",if center{"中心"}else{"原点"},origin[0],origin[1],origin[2]),false);}
+                }else{set_status("准星未对准方块，位置未更改",true);}
+            }
             Btn::Step => {
                 let next = match *lock(&STEP) {
                     1 => 4,
@@ -6790,12 +6920,14 @@ fn act(host: &mut dyn ClientHost, target: Target) {
             Btn::MoveY(dy) => shift_origin(host, 0, dy, 0),
             Btn::MoveZ(dz) => shift_origin(host, 0, 0, dz),
             Btn::Rotate => {
+                if position_pending(){return;}
                 let mut r = lock(&ROT);
                 *r = (*r + 1) & 3;
                 drop(r);
                 reapply_transform(host);
             }
             Btn::Mirror => {
+                if position_pending(){return;}
                 let mut m = lock(&MIRROR);
                 *m = !*m;
                 drop(m);
@@ -6809,6 +6941,7 @@ fn act(host: &mut dyn ClientHost, target: Target) {
 
 /// 旋转/镜像改动后：本地按新朝向重解析预览，同时通知服务端按新朝向重载蓝图。
 fn reapply_transform(host: &mut dyn ClientHost) {
+    if let Some(ui)=lock(&UI).as_mut(){ui.auto_place=false;}clear_easy_hold();
     *lock(&VERIFY) = None;
     let rot = *lock(&ROT);
     let mirror = *lock(&MIRROR);
@@ -7121,20 +7254,18 @@ fn verify_tick(host: &dyn ClientHost) {
 }
 
 fn shift_origin(host: &dyn ClientHost, dx: i32, dy: i32, dz: i32) {
-    *lock(&VERIFY) = None;
+    if position_pending(){return;}
     let Some(model) = lock(&MODEL).clone() else {
         set_status("先加载一个投影", true);
         return;
     };
-    let Some(mut origin) = current_origin(host, &model) else {
+    let Some(origin) = current_origin(host, &model) else {
         set_status("取不到你的坐标", true);
         return;
     };
     let step = *lock(&STEP);
-    origin[0] += dx * step;
-    origin[1] += dy * step;
-    origin[2] += dz * step;
-    *lock(&ORIGIN) = Some(origin);
+    let Some(origin)=moved_origin(origin,[dx,dy,dz],step)else{set_status("投影位置超出范围",true);return;};
+    if !apply_origin(&model,origin){return;}
     set_status(
         format!("落点：X {} Y {} Z {}", origin[0], origin[1], origin[2]),
         false,
@@ -7365,4 +7496,28 @@ fn manual_placement_restriction_respects_real_subregions_and_layer(){
  let s=format!("minecraft:redstone_wire[north={a},east={b},south={c},west={d},power=12]");let index=ghost_model_index(&s).unwrap();assert_eq!(crate::ghost_models::GHOST_MODEL_KEYS[index as usize],redstone_model_key(&s).unwrap());assert_eq!(wire_power(&s),12);
  }}}}
  assert_eq!(wire_tint(0,0xa6ffffff),0xa64c0000);assert_eq!(wire_tint(15,0xa6ffffff),0xa6ff3200);assert_eq!(wire_tint(255,0xa6e8e8e8),0xa6e8e8e8);
+}
+
+#[test]fn mobile_position_controls_fit_and_use_real_actions(){
+ for (w,h) in [(240.,180.),(320.,240.),(480.,270.),(1024.,768.)]{
+        let (panel,rects)=position_editor_layout(w,h,12);
+        let (compact,compact_rects)=position_editor_layout(w,h,4);
+        assert!(compact_rects.len()==4&&compact[1]+compact[3]<=h&&compact[3]<panel[3]);
+    assert!(panel[0]+panel[2] < w*0.5+5.&&panel[1]+panel[3]<=h);
+    let targets=position_targets(4,1,false);
+    assert!(targets[0].0==Target::Button(Btn::Aim)&&targets[1].0==Target::Button(Btn::AimCorner)&&targets[11].0==Target::PositionDone);
+    for (i,a) in rects.iter().enumerate(){
+       assert!(a[0]>=panel[0]&&a[0]+a[2]<=panel[0]+panel[2]+0.01&&a[1]>=panel[1]&&a[1]+a[3]<=panel[1]+panel[3]+0.01&&a[2]>0.&&a[3]>0.);
+       for b in rects.iter().skip(i+1){assert!(a[0]+a[2]<=b[0]+0.01||b[0]+b[2]<=a[0]+0.01||a[1]+a[3]<=b[1]+0.01||b[1]+b[3]<=a[1]+0.01);}
+    }
+ }
+}
+#[test]fn position_center_corner_and_checked_nudges(){
+ assert_eq!(hit_origin([10,64,-10],[9,10,6],3,true),Some([6,62,-13]));
+ assert_eq!(hit_origin([10,64,-10],[9,10,6],3,false),Some([10,62,-10]));
+ assert_eq!(hit_origin([i32::MIN,0,0],[9,10,6],3,true),None);
+ assert_eq!(moved_origin([10,62,-10],[-1,1,0],4),Some([6,66,-10]));
+ assert_eq!(moved_origin([i32::MAX,0,0],[1,0,0],16),None);
+ assert!(valid_projection_origin([-30_000_000,-64,29_999_990],[1,16,10]));
+ assert!(!valid_projection_origin([29_999_999,0,0],[2,1,1]));
 }

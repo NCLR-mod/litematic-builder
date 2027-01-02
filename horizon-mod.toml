@@ -1,7 +1,7 @@
 id = "litematic_builder"
 name = "投影搭建器"
-version = "0.27.71"
-description = "0.27.71：原版拉杆墙面/地面/天花板方向与红石粉连接、爬墙和信号颜色。"
+version = "0.27.72"
+description = "0.27.72：导入后实时触屏定位、准星中心或原点、坐标微调与确认。"
 
 
 authors = ["NCLR community"]
@@ -11,5 +11,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 256
 
 [wasm]
-sha512 = "aa9ef4c5753fe840802b8eae53bc40061c1741fa2f0520ab1d5c63d404097a4415f0cda4958ee7026908e8e93c469a4f45c3081530749458233c801936f6404c"
+sha512 = "87a9c156a9d01df66a379abcbacda9769072a877e02296fef238c738740c5bf6bda23fa97f0f20dbe6a312dba8065d2ee4c63ceda03af62e123bb7d04f217db8"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
